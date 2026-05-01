@@ -9,12 +9,21 @@ from app.schemas.qdrant_schema import (
 )
 
 
+class QdrantCollectionMissingError(RuntimeError):
+    pass
+
+
 class QdrantAPI:
     def __init__(self, host: str, collection: str):
         self.host = host
         self.collection = collection
 
     # ------------------------------ Collection ------------------------------
+
+    def collection_exists(self) -> bool:
+        url = f"{self.host}/collections/{self.collection}"
+        response = requests.get(url)
+        return response.status_code == 200
 
     def create_collection(self, vector_size: int = 1536):
         url = f"{self.host}/collections/{self.collection}"
@@ -29,7 +38,14 @@ class QdrantAPI:
                 "sparse": {}
             }
         }
-        return requests.put(url, json=payload).json()
+        response = requests.put(url, json=payload)
+        response.raise_for_status()
+        return response.json()
+
+    def ensure_collection(self, vector_size: int = 1536):
+        if not self.collection_exists():
+            return self.create_collection(vector_size)
+        return self.get_collection_info()
 
     def delete_collection(self):
         url = f"{self.host}/collections/{self.collection}"
@@ -37,7 +53,11 @@ class QdrantAPI:
 
     def get_collection_info(self):
         url = f"{self.host}/collections/{self.collection}"
-        return requests.get(url).json()
+        response = requests.get(url)
+        if response.status_code == 404:
+            raise QdrantCollectionMissingError(f"Collection not found: {self.collection}")
+        response.raise_for_status()
+        return response.json()
 
     def create_snapshot(self):
         url = f"{self.host}/collections/{self.collection}/snapshots"

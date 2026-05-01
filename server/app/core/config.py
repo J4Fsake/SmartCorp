@@ -39,7 +39,7 @@ class Settings(BaseSettings):
     CELERY_BROKER_URL: str = "redis://redis:6379/0"
     CELERY_RESULT_BACKEND: str = "redis://redis:6379/1"
     LOCAL_STORAGE_ROOT: str = "./app/doc/uploads"
-    INGESTION_MAX_LOCAL_CONCURRENCY: int = 2
+    INGESTION_MAX_LOCAL_CONCURRENCY: int = 1
     INGESTION_SLOT_ACQUIRE_TIMEOUT_SECONDS: int = 5
     INGESTION_RETRY_BASE_SECONDS: int = 15
     INGESTION_RETRY_MAX_SECONDS: int = 300
@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     INGESTION_DISTRIBUTED_SLOT_TTL_SECONDS: int = 900
     INGESTION_DISTRIBUTED_COUNTER_KEY: str = "smartcope:ingestion:inflight"
     INGESTION_DISTRIBUTED_REDIS_URL: str | None = None
+    INGESTION_EMBED_BATCH_SIZE: int = 64
+    INGESTION_UPSERT_BATCH_SIZE: int = 64
+    DB_POOL_RECYCLE_SECONDS: int = 180
+    DB_POOL_SIZE: int = 5
+    DB_MAX_OVERFLOW: int = 10
     DOCUMENTS_MAX_OFFSET: int = 10000
     ROLE_MANAGER_ALLOWLIST: str = "admin"
     OPENAI_API_KEY: str | None = Field(
