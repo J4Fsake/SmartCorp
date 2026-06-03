@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 from jose import JWTError, jwt
 from passlib.context import CryptContext
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -21,7 +22,10 @@ def get_password_hash(password: str) -> str:
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password, hashed_password)
+    try:
+        return pwd_context.verify(plain_password, hashed_password)
+    except Exception:
+        return False
 
 
 def _hash_token(token: str) -> str:
@@ -64,12 +68,15 @@ def get_user_by_email(email: str, db: Session) -> User | None:
 
 def create_user(user_data: SignupRequest, db: Session) -> User:
     default_role = db.query(Role).filter(Role.name == "user").first()
+    if default_role is None:
+        raise RuntimeError("Default role 'user' is missing from the database")
+
     user = User(
         email=user_data.email,
         name=user_data.name,
         password_hash=get_password_hash(user_data.password),
         role="user",
-        role_id=default_role.id if default_role else None,
+        role_id=default_role.id,
     )
     db.add(user)
     db.commit()
@@ -82,14 +89,19 @@ def authenticate_user(email: str, password: str, db: Session) -> User | None:
     if not user or user.state != "active":
         return None
     if not verify_password(password, user.password_hash):
+        logger.error("Invalid password for user", extra={"email": email})
         return None
     return user
 
 
 def store_refresh_token(user: User, refresh_token: str, db: Session) -> None:
-    user.refresh_token = _hash_token(refresh_token)
-    db.add(user)
-    db.commit()
+    try:
+        user.refresh_token = _hash_token(refresh_token)
+        db.add(user)
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise
 
 
 def validate_refresh_token(user: User, refresh_token: str) -> bool:
@@ -100,7 +112,11 @@ def validate_refresh_token(user: User, refresh_token: str) -> bool:
 
 
 def clear_refresh_token(user: User, db: Session) -> None:
-    user.refresh_token = None
-    db.add(user)
-    db.commit()
+    try:
+        user.refresh_token = None
+        db.add(user)
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        raise
 

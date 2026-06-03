@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 DocumentStatus = Literal["pending", "processing", "ready", "failed", "deleted"]
+IngestionJobStatus = Literal["queued", "running", "succeeded", "failed", "retrying"]
 
 
 class DuplicateDocumentSummary(BaseModel):
@@ -54,6 +55,41 @@ class ConfirmDocumentUploadRequest(BaseModel):
         return self
 
 
+class PermissionSummary(BaseModel):
+    role_id: UUID
+    granted_at: datetime | None = None
+
+
+class IngestionJobSummary(BaseModel):
+    job_id: UUID | None = None
+    status: IngestionJobStatus | None = None
+    current_stage: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    attempt_number: int | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class DocumentView(BaseModel):
+    id: UUID
+    filename: str
+    file_url: str
+    file_size_bytes: int | None = None
+    mime_type: str | None = None
+    file_hash: str
+    effective_date: datetime | None = None
+    status: DocumentStatus
+    error_message: str | None = None
+    deleted_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime | None = None
+    permissions: list[PermissionSummary] = Field(default_factory=list)
+    latest_job: IngestionJobSummary | None = None
+
+
 class DocumentResponse(BaseModel):
     id: UUID
     filename: str
@@ -68,6 +104,7 @@ class DocumentResponse(BaseModel):
     created_at: datetime
     updated_at: datetime | None = None
     role_ids: list[UUID]
+    latest_job: IngestionJobSummary | None = None
 
 
 class ConfirmDocumentUploadResponse(BaseModel):
@@ -102,6 +139,26 @@ class DocumentQueueResponse(BaseModel):
 
 class UpdateDocumentPermissionsRequest(BaseModel):
     role_ids: list[UUID] = Field(min_length=1)
+
+
+class IngestionJobDetailResponse(BaseModel):
+    job_id: UUID
+    document_id: UUID
+    status: IngestionJobStatus
+    current_stage: str | None = None
+    error_message: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    attempt_number: int | None = None
+    created_at: datetime
+    updated_at: datetime | None = None
+
+
+class RetryIngestionJobResponse(BaseModel):
+    source_job_id: UUID
+    job_id: UUID
+    document_id: UUID
+    status: IngestionJobStatus
 
 
 class DocumentStatsResponse(BaseModel):

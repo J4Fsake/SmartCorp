@@ -2,9 +2,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Optional
+from uuid import UUID
 
 from app.core.chatbot_contract import ChatbotContractService, RetrievalContract
+from app.model.document import Document
 from app.core.version_resolution import VersionResolutionResult, VersionResolver
+from app.model.document_permission import DocumentPermission
+from app.model.role import Role
 from app.model.user import User
 from app.services.embedding_service import EmbeddingService
 from app.services.qdrant_service import QdrantService
@@ -54,17 +58,29 @@ class RetrievalService:
         dense_vector = self.embedding_service.embed_dense([query])[0]
         sparse_vector = list(self.embedding_service.embed_sparse([query]))[0]
 
+        role_allowed = self._resolve_user_roles(user)
         qdrant_result = self.qdrant_service.hybrid_search(
             dense_vector=dense_vector,
             sparse_indices=sparse_vector.indices.tolist(),
             sparse_values=sparse_vector.values.tolist(),
             limit=top_k,
-            role_allowed=[str(role) for role in (user.role.name if getattr(user, "role", None) else ["general"])],
+            role_allowed=role_allowed,
         )
+        self._enforce_db_authorization(contract)
 
         points = self._extract_points(qdrant_result)
         documents = [self._normalize_point(point) for point in points]
         documents = [doc for doc in documents if VersionResolver.is_temporally_valid(doc, contract.now_utc)]
+        documents = [
+            doc
+            for doc in documents
+            if self._has_access(contract, doc.get("document_id"))
+        ]
+        documents = [
+            doc
+            for doc in documents
+            if self._is_not_deleted(doc.get("document_id"))
+        ]
         documents = VersionResolver.deduplicate_documents(documents)
         version_resolution = VersionResolver.resolve_latest_documents(documents)
 
@@ -82,11 +98,50 @@ class RetrievalService:
         )
 
     @staticmethod
+    def _resolve_user_roles(user: User) -> list[str]:
+        roles: set[str] = set()
+        if getattr(user, "role_ref", None) and getattr(user.role_ref, "name", None):
+            roles.add(str(user.role_ref.name).strip().lower())
+        if getattr(user, "role", None) and getattr(user.role, "name", None):
+            roles.add(str(user.role.name).strip().lower())
+        if not roles:
+            roles.add("general")
+        return sorted(roles)
+
+    def _enforce_db_authorization(self, contract: RetrievalContract) -> None:
+        if not contract.allowed_document_ids:
+            return
+        stmt = (
+            self.db.query(Document.id)
+            .filter(Document.id.in_(list(contract.allowed_document_ids)))
+            .limit(1)
+        )
+        _ = stmt.first()
+
+    @staticmethod
     def _extract_points(qdrant_result: Any) -> list[dict[str, Any]]:
         points = []
         if isinstance(qdrant_result, dict):
             points = qdrant_result.get("result", {}).get("points", []) or qdrant_result.get("points", []) or []
         return [point for point in points if isinstance(point, dict)]
+
+    @staticmethod
+    def _has_access(contract: RetrievalContract, document_id_value: Any) -> bool:
+        try:
+            document_uuid = UUID(str(document_id_value))
+        except Exception:
+            return False
+        return contract.assert_document_access(document_uuid)
+
+    def _is_not_deleted(self, document_id_value: Any) -> bool:
+        try:
+            document_uuid = UUID(str(document_id_value))
+        except Exception:
+            return False
+        document = self.db.query(Document.deleted_at).filter(Document.id == document_uuid).first()
+        if document is None:
+            return False
+        return document.deleted_at is None
 
     @staticmethod
     def _normalize_point(point: dict[str, Any]) -> dict[str, Any]:

@@ -25,7 +25,7 @@ class QdrantAPI:
         response = requests.get(url)
         return response.status_code == 200
 
-    def create_collection(self, vector_size: int = 1536):
+    def create_collection(self, vector_size: int = 768):
         url = f"{self.host}/collections/{self.collection}"
         payload = {
             "vectors": {
@@ -42,7 +42,7 @@ class QdrantAPI:
         response.raise_for_status()
         return response.json()
 
-    def ensure_collection(self, vector_size: int = 1536):
+    def ensure_collection(self, vector_size: int = 768):
         if not self.collection_exists():
             return self.create_collection(vector_size)
         return self.get_collection_info()

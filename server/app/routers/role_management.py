@@ -13,6 +13,7 @@ from app.model.document import Document
 from app.model.document_permission import DocumentPermission
 from app.model.role import Role
 from app.model.user import User
+from app.tasks.ingestion_tasks import sync_document_role_payload
 from app.schemas.role import (
     RoleCreateRequest,
     RoleDetailResponse,
@@ -300,6 +301,12 @@ def grant_document_to_role(
     db.add(DocumentPermission(role_id=role_id, document_id=document_id))
     db.commit()
     db.refresh(document)
+
+    try:
+        sync_document_role_payload.delay(str(document_id))
+    except Exception:
+        pass
+
     return _to_role_document_response(document)
 
 
@@ -327,6 +334,12 @@ def revoke_document_from_role(
     document = permission.document
     db.delete(permission)
     db.commit()
+
+    try:
+        sync_document_role_payload.delay(str(document_id))
+    except Exception:
+        pass
+
     return _to_role_document_response(document)
 
 

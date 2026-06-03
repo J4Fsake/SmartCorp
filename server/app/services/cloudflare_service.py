@@ -1,8 +1,13 @@
 import base64
 import uuid
+from io import BytesIO
+from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
+
 import boto3
 from botocore.client import Config
+
 from app.core.config import get_settings
 
 
@@ -198,3 +203,35 @@ class CloudflareR2Service:
             return files
         except Exception as e:
             raise RuntimeError(f"Failed to list files from R2: {e}")
+
+    def resolve_storage_key(self, file_reference: str) -> str:
+        reference = (file_reference or "").strip()
+        if not reference:
+            raise ValueError("Missing file reference")
+        if reference.startswith("file://"):
+            return reference.removeprefix("file://")
+        parsed = urlparse(reference)
+        if parsed.scheme in {"http", "https"}:
+            path = parsed.path.lstrip("/")
+            return path
+        return reference
+
+    def download_file_as_stream(self, file_reference: str) -> BytesIO:
+        key = self.resolve_storage_key(file_reference)
+        try:
+            response = self.s3_client.get_object(Bucket=self.bucket_name, Key=key)
+            body = response.get("Body")
+            if body is None:
+                raise FileNotFoundError("ingestion_file_not_found")
+
+            data = body.read()
+            if not data:
+                raise FileNotFoundError("ingestion_file_not_found")
+
+            stream = BytesIO(data)
+            stream.seek(0)
+            return stream
+        except FileNotFoundError:
+            raise
+        except Exception as e:
+            raise RuntimeError(f"Failed to download file from R2: {e}")

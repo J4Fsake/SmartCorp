@@ -19,6 +19,7 @@ import {
   deleteDocument,
   listDocuments,
   listRoles,
+  getIngestionJob,
   retryDocumentIngestion,
   type DocumentRecord,
   type DocumentStatus,
@@ -214,6 +215,12 @@ export function DocumentTable() {
     try {
       const updated = await updateDocumentPermissions(openPopoverId, draftRoleIds);
       setDocuments((prev) => prev.map((doc) => (doc.id === updated.id ? updated : doc)));
+      if (updated.latest_job?.job_id) {
+        const refreshed = await getIngestionJob(updated.latest_job.job_id);
+        setDocuments((prev) =>
+          prev.map((doc) => (doc.id === updated.id ? { ...updated, latest_job: refreshed } : doc)),
+        );
+      }
       setOpenPopoverId(null);
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : 'Failed to update permissions.');
@@ -225,7 +232,12 @@ export function DocumentTable() {
   const handleRetry = async (documentId: string) => {
     setRetryingId(documentId);
     try {
-      await retryDocumentIngestion(documentId);
+      const currentDocument = documents.find((doc) => doc.id === documentId);
+      const jobId = currentDocument?.latest_job?.job_id;
+      if (!jobId) {
+        throw new Error('No ingestion job available for retry.');
+      }
+      await retryDocumentIngestion(jobId);
       await loadDocuments();
     } catch (retryError) {
       setError(retryError instanceof Error ? retryError.message : 'Failed to retry ingestion.');

@@ -1,3 +1,5 @@
+import logging
+
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
 
@@ -18,6 +20,7 @@ from app.services.auth_service import (
     validate_refresh_token,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/auth", tags=["auth"])
 settings = get_settings()
 
@@ -73,7 +76,16 @@ def login(payload: LoginRequest, response: Response, db: Session = Depends(get_d
 
     access_token = create_access_token(str(user.id))
     refresh_token = create_refresh_token(str(user.id))
-    store_refresh_token(user, refresh_token, db)
+    logger.info("Login successful", extra={"email": payload.email})
+    try:
+        store_refresh_token(user, refresh_token, db)
+    except Exception as exc:
+        logger.exception("Failed to persist refresh token for login", extra={"email": payload.email})
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to persist refresh token",
+        ) from exc
 
     _set_auth_cookies(response, access_token, refresh_token)
     return AuthResponse(user=UserResponse.model_validate(user), token_type="bearer")
@@ -99,7 +111,15 @@ def refresh_token(
 
     new_access = create_access_token(str(user.id))
     new_refresh = create_refresh_token(str(user.id))
-    store_refresh_token(user, new_refresh, db)
+    try:
+        store_refresh_token(user, new_refresh, db)
+    except Exception as exc:
+        logger.exception("Failed to rotate refresh token", extra={"user_id": str(user.id)})
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to persist refresh token",
+        ) from exc
 
     _set_auth_cookies(response, new_access, new_refresh)
     return TokenResponse(access_token=new_access, refresh_token=new_refresh, token_type="bearer")
