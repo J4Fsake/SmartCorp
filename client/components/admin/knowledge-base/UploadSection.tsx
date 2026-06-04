@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { UploadCloud, X, ChevronDown } from 'lucide-react';
 import { listRoles, RoleOption, uploadDocuments } from '@/lib/auth-api';
 
-const ACCEPTED_EXTENSIONS = ['pdf', 'docx', 'json', 'md'];
+const ACCEPTED_EXTENSIONS = ['pdf', 'docx', 'md'];
 
 function getFileExtension(fileName: string) {
   const parts = fileName.split('.');
@@ -39,10 +39,14 @@ export function UploadSection() {
         if (!mounted) {
           return;
         }
-        setAvailableRoles(roles);
+        const allowedRoles = roles.filter((role) => {
+          const normalized = role.name.toLowerCase();
+          return normalized === 'admin' || normalized === 'manager';
+        });
 
-        const adminRole = roles.find((role) => role.name.toLowerCase() === 'admin');
-        const defaultRoleId = adminRole?.id || roles[0]?.id;
+        setAvailableRoles(allowedRoles);
+
+        const defaultRoleId = allowedRoles[0]?.id;
         setSelectedRoleIds(defaultRoleId ? [defaultRoleId] : []);
       } catch (error) {
         if (!mounted) {
@@ -81,8 +85,7 @@ export function UploadSection() {
   const resetForm = () => {
     setFiles([]);
     setEffectiveDate('');
-    const adminRole = availableRoles.find((role) => role.name.toLowerCase() === 'admin');
-    const defaultRoleId = adminRole?.id || availableRoles[0]?.id;
+    const defaultRoleId = availableRoles[0]?.id;
     setSelectedRoleIds(defaultRoleId ? [defaultRoleId] : []);
     setIsDropdownOpen(false);
   };
@@ -184,18 +187,24 @@ export function UploadSection() {
 
     setIsSubmitting(true);
     try {
-      const result = await uploadDocuments({
-        files,
-        effectiveDate,
-        roleIds: selectedRoleIds,
-      });
+      const uploadResults: string[] = [];
 
-      if (result.uploaded > 0) {
-        setSubmitSuccess(result.message);
-        resetForm();
-      } else {
-        setSubmitError(result.items.map((item) => `${item.filename}: ${item.detail}`).join(' | '));
+      for (const file of files) {
+        const result = await uploadDocuments({
+          file,
+          effectiveDate,
+          roleIds: selectedRoleIds,
+        });
+
+        uploadResults.push(result.message || `Uploaded ${file.name}`);
       }
+
+      setSubmitSuccess(
+        files.length === 1
+          ? uploadResults[0]
+          : `Uploaded ${uploadResults.length} files successfully.`,
+      );
+      resetForm();
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Upload failed. Please try again.';
       setSubmitError(message);
@@ -234,7 +243,7 @@ export function UploadSection() {
           ref={fileInputRef}
           type="file"
           multiple
-          accept=".pdf,.docx,.json,.md"
+          accept=".pdf,.docx,.md"
           onChange={handleFileInputChange}
           className="hidden"
         />
@@ -244,7 +253,7 @@ export function UploadSection() {
         <div className="text-center">
           <h3 className="font-headline font-bold text-lg">Drag & Drop Zone</h3>
           <p className="text-sm text-on-surface-variant px-4 mt-1">
-            Supported formats: PDF, DOCX, JSON, MD.
+            Supported formats: PDF, DOCX, MD.
           </p>
         </div>
         <button
@@ -327,7 +336,12 @@ export function UploadSection() {
                 <div className="fixed inset-0 z-40" onClick={() => setIsDropdownOpen(false)}></div>
                 <div className="absolute top-full left-0 w-full mt-2 bg-white rounded-xl shadow-2xl border border-slate-200 z-50 overflow-hidden animate-in fade-in slide-in-from-top-2 duration-200">
                   <div className="p-1 max-h-48 overflow-y-auto">
-                    {availableRoles.map((role) => (
+                    {availableRoles
+                      .filter((role) => {
+                        const normalized = role.name.toLowerCase();
+                        return normalized === 'admin' || normalized === 'manager';
+                      })
+                      .map((role) => (
                       <label key={role.id} className="px-4 py-2 hover:bg-slate-50 text-sm font-medium flex items-center gap-3 text-on-surface cursor-pointer rounded-lg">
                         <input 
                           type="checkbox" 

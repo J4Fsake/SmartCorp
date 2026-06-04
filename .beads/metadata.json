@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "SmartCope",
+  "project_id": "44fe0e3c-2f15-4730-8a2b-89060ebdb117"
+}

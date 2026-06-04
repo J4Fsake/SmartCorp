@@ -1,4 +1,4 @@
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:8000/api';
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:8001/api';
 
 export interface AuthUser {
   id: string;
@@ -21,25 +21,17 @@ export interface SignupPayload {
 }
 
 export interface UploadDocumentsPayload {
-  files: File[];
-  effectiveDate: string;
+  file: File;
   roleIds: string[];
+  effectiveDate?: string;
 }
 
 export interface UploadDocumentsResponse {
   message: string;
-  uploaded: number;
-  duplicates: number;
-  failed: number;
-  items: UploadDocumentItemResult[];
-}
-
-export interface UploadDocumentItemResult {
-  filename: string;
-  status: 'uploaded' | 'duplicate' | 'failed';
-  detail: string;
-  documentId?: string;
-  taskId?: string;
+  document: ConfirmDocumentUploadResponse['document'];
+  task_id?: string | null;
+  merged?: boolean;
+  qdrant_sync_queued?: boolean;
 }
 
 export interface RoleOption {
@@ -142,6 +134,18 @@ export interface ConfirmDocumentUploadResponse {
   };
 }
 
+export interface IngestionJobSummary {
+  job_id?: string | null;
+  status?: 'queued' | 'running' | 'succeeded' | 'failed' | 'retrying' | null;
+  current_stage?: string | null;
+  error_message?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  attempt_number?: number | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
 export type DocumentStatus = 'pending' | 'processing' | 'ready' | 'failed' | 'deleted';
 
 export interface DocumentRecord {
@@ -158,6 +162,7 @@ export interface DocumentRecord {
   created_at: string;
   updated_at?: string | null;
   role_ids: string[];
+  latest_job?: IngestionJobSummary | null;
 }
 
 export interface DocumentsListResponse {
@@ -226,16 +231,46 @@ function getErrorMessage(payload: unknown, fallback: string): string {
   return fallback;
 }
 
-function bufferToHex(buffer: ArrayBuffer): string {
-  return Array.from(new Uint8Array(buffer))
-    .map((byte) => byte.toString(16).padStart(2, '0'))
-    .join('');
+let refreshPromise: Promise<void> | null = null;
+
+async function refreshAccessToken(): Promise<void> {
+  if (!refreshPromise) {
+    refreshPromise = (async () => {
+      const response = await fetch(`${API_BASE_URL}/auth/refresh`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null);
+        throw new AuthApiError(getErrorMessage(payload, 'Session expired.'), response.status);
+      }
+    })().finally(() => {
+      refreshPromise = null;
+    });
+  }
+
+  return refreshPromise;
 }
 
-async function computeSha256(file: File): Promise<string> {
-  const bytes = await file.arrayBuffer();
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return bufferToHex(digest);
+async function fetchWithAuthRetry(
+  input: RequestInfo | URL,
+  init: RequestInit,
+  options?: { retryOn401?: boolean },
+): Promise<Response> {
+  const shouldRetry = options?.retryOn401 ?? true;
+  const response = await fetch(input, { ...init, credentials: 'include' });
+
+  if (response.status !== 401 || !shouldRetry) {
+    return response;
+  }
+
+  await refreshAccessToken();
+  return fetch(input, { ...init, credentials: 'include' });
+}
+
+export async function refreshSession(): Promise<void> {
+  await refreshAccessToken();
 }
 
 export async function login(email: string, password: string): Promise<LoginResponse> {
@@ -275,9 +310,8 @@ export async function signup(payload: SignupPayload): Promise<LoginResponse> {
 }
 
 export async function getCurrentUser(): Promise<AuthUser> {
-  const response = await fetch(`${API_BASE_URL}/auth/me`, {
+  const response = await fetchWithAuthRetry(`${API_BASE_URL}/auth/me`, {
     method: 'GET',
-    credentials: 'include',
   });
 
   if (!response.ok) {
@@ -525,11 +559,10 @@ export async function getProcessingQueue(includeFailed = false): Promise<Process
     query.set('include_failed', 'true');
   }
 
-  const response = await fetch(
+  const response = await fetchWithAuthRetry(
     `${API_BASE_URL}/documents/queue${query.toString() ? `?${query.toString()}` : ''}`,
     {
       method: 'GET',
-      credentials: 'include',
     },
   );
 
@@ -539,6 +572,10 @@ export async function getProcessingQueue(includeFailed = false): Promise<Process
   }
 
   return response.json() as Promise<ProcessingQueueResponse>;
+}
+
+export async function getDocumentById(documentId: string): Promise<DocumentRecord> {
+  return getDocumentDetail(documentId);
 }
 
 export async function listDocuments(options?: {
@@ -593,9 +630,8 @@ export async function getDocumentDetail(documentId: string): Promise<DocumentRec
 }
 
 export async function getDocumentStats(): Promise<DocumentStatsResponse> {
-  const response = await fetch(`${API_BASE_URL}/documents/stats`, {
+  const response = await fetchWithAuthRetry(`${API_BASE_URL}/documents/stats`, {
     method: 'GET',
-    credentials: 'include',
   });
 
   if (!response.ok) {
@@ -607,37 +643,65 @@ export async function getDocumentStats(): Promise<DocumentStatsResponse> {
 }
 
 export async function updateDocumentPermissions(documentId: string, roleIds: string[]): Promise<DocumentRecord> {
-  const response = await fetch(`${API_BASE_URL}/documents/${documentId}/permissions`, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    credentials: 'include',
-    body: JSON.stringify({
-      role_ids: roleIds,
-    }),
-  });
+  const currentDocument = await getDocumentDetail(documentId);
+  const currentRoleIds = new Set(currentDocument.role_ids);
+  const nextRoleIds = new Set(roleIds);
 
-  if (!response.ok) {
-    const payload = await response.json().catch(() => null);
-    throw new AuthApiError(getErrorMessage(payload, 'Failed to update document permissions.'), response.status);
+  const toGrant = [...nextRoleIds].filter((roleId) => !currentRoleIds.has(roleId));
+  const toRevoke = [...currentRoleIds].filter((roleId) => !nextRoleIds.has(roleId));
+
+  for (const roleId of toGrant) {
+    const response = await fetch(`${API_BASE_URL}/roles/${roleId}/documents/${documentId}`, {
+      method: 'PUT',
+      credentials: 'include',
+    });
+
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null);
+      throw new AuthApiError(getErrorMessage(payload, 'Failed to update document permissions.'), response.status);
+    }
   }
 
-  return response.json() as Promise<DocumentRecord>;
+  for (const roleId of toRevoke) {
+    const response = await fetch(`${API_BASE_URL}/roles/${roleId}/documents/${documentId}`, {
+      method: 'DELETE',
+      credentials: 'include',
+    });
+
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null);
+      throw new AuthApiError(getErrorMessage(payload, 'Failed to update document permissions.'), response.status);
+    }
+  }
+
+  return getDocumentDetail(documentId);
 }
 
-export async function retryDocumentIngestion(documentId: string): Promise<ConfirmDocumentUploadResponse> {
-  const response = await fetch(`${API_BASE_URL}/documents/${documentId}/retry`, {
-    method: 'POST',
+export interface IngestionJobDetailResponse {
+  job_id: string;
+  document_id: string;
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'retrying';
+  current_stage?: string | null;
+  error_message?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  attempt_number?: number | null;
+  created_at: string;
+  updated_at?: string | null;
+}
+
+export async function getIngestionJob(jobId: string): Promise<IngestionJobDetailResponse> {
+  const response = await fetch(`${API_BASE_URL}/ingestion-jobs/${jobId}`, {
+    method: 'GET',
     credentials: 'include',
   });
 
   if (!response.ok) {
     const payload = await response.json().catch(() => null);
-    throw new AuthApiError(getErrorMessage(payload, 'Failed to retry document ingestion.'), response.status);
+    throw new AuthApiError(getErrorMessage(payload, 'Failed to load ingestion job details.'), response.status);
   }
 
-  return response.json() as Promise<ConfirmDocumentUploadResponse>;
+  return response.json() as Promise<IngestionJobDetailResponse>;
 }
 
 export async function deleteDocument(documentId: string): Promise<DeleteDocumentResponse> {
@@ -654,145 +718,37 @@ export async function deleteDocument(documentId: string): Promise<DeleteDocument
   return response.json() as Promise<DeleteDocumentResponse>;
 }
 
-export async function precheckDocument(fileHash: string): Promise<PrecheckDocumentResponse> {
-  const response = await fetch(`${API_BASE_URL}/documents/precheck`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    credentials: 'include',
-    body: JSON.stringify({ file_hash: fileHash }),
-  });
-
-  if (!response.ok) {
-    const payload = await response.json().catch(() => null);
-    throw new AuthApiError(getErrorMessage(payload, 'Precheck failed.'), response.status);
+export async function createDocument(payload: {
+  file: File;
+  roleIds: string[];
+  effectiveDate?: string;
+}): Promise<ConfirmDocumentUploadResponse> {
+  const formData = new FormData();
+  formData.append('file', payload.file);
+  payload.roleIds.forEach((roleId) => formData.append('role_ids', roleId));
+  if (payload.effectiveDate) {
+    formData.append('effective_date', payload.effectiveDate);
   }
 
-  return response.json() as Promise<PrecheckDocumentResponse>;
-}
-
-export async function uploadDocumentFile(file: File): Promise<DocumentUploadResponse> {
-  const formData = new FormData();
-  formData.append('file', file);
-
-  const response = await fetch(`${API_BASE_URL}/documents/upload`, {
+  const response = await fetch(`${API_BASE_URL}/documents`, {
     method: 'POST',
     credentials: 'include',
     body: formData,
   });
 
   if (!response.ok) {
-    const payload = await response.json().catch(() => null);
-    throw new AuthApiError(getErrorMessage(payload, 'Upload failed. Please try again.'), response.status);
-  }
-
-  return response.json() as Promise<DocumentUploadResponse>;
-}
-
-export async function confirmDocumentUpload(payload: {
-  uploadToken?: string;
-  fileHash?: string;
-  roleIds: string[];
-  effectiveDate?: string;
-  clientFileHash?: string;
-}): Promise<ConfirmDocumentUploadResponse> {
-  if (!payload.uploadToken && !payload.fileHash) {
-    throw new AuthApiError('Missing upload identifier.', 400);
-  }
-
-  const response = await fetch(`${API_BASE_URL}/documents/confirm`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    credentials: 'include',
-    body: JSON.stringify({
-      upload_token: payload.uploadToken || null,
-      file_hash: payload.fileHash || null,
-      role_ids: payload.roleIds,
-      effective_date: payload.effectiveDate || null,
-      client_file_hash: payload.clientFileHash || null,
-    }),
-  });
-
-  if (!response.ok) {
-    const errorPayload = await response.json().catch(() => null);
-    throw new AuthApiError(
-      getErrorMessage(errorPayload, 'Confirm upload failed. Please try again.'),
-      response.status,
-    );
+    const payloadData = await response.json().catch(() => null);
+    throw new AuthApiError(getErrorMessage(payloadData, 'Upload failed. Please try again.'), response.status);
   }
 
   return response.json() as Promise<ConfirmDocumentUploadResponse>;
 }
 
 export async function uploadDocuments(payload: UploadDocumentsPayload): Promise<UploadDocumentsResponse> {
-  const items: UploadDocumentItemResult[] = [];
-  let uploaded = 0;
-  let duplicates = 0;
-  let failed = 0;
-
-  for (const file of payload.files) {
-    try {
-      const fileHash = await computeSha256(file);
-      const precheck = await precheckDocument(fileHash);
-
-      if (precheck.duplicate) {
-        const merged = await confirmDocumentUpload({
-          fileHash,
-          roleIds: payload.roleIds,
-          effectiveDate: payload.effectiveDate,
-          clientFileHash: fileHash,
-        });
-
-        uploaded += 1;
-        duplicates += 1;
-        items.push({
-          filename: file.name,
-          status: 'uploaded',
-          detail: merged.message,
-          documentId: merged.document.id,
-          taskId: merged.task_id || undefined,
-        });
-        continue;
-      }
-
-      const uploadedFile = await uploadDocumentFile(file);
-      const confirmed = await confirmDocumentUpload({
-        uploadToken: uploadedFile.upload_token,
-        roleIds: payload.roleIds,
-        effectiveDate: payload.effectiveDate,
-        clientFileHash: fileHash,
-      });
-
-      uploaded += 1;
-      items.push({
-        filename: file.name,
-        status: 'uploaded',
-        detail: confirmed.message,
-        documentId: confirmed.document.id,
-        taskId: confirmed.task_id || undefined,
-      });
-    } catch (error) {
-      failed += 1;
-      items.push({
-        filename: file.name,
-        status: 'failed',
-        detail: error instanceof Error ? error.message : 'Upload failed.',
-      });
-    }
-  }
-
-  const message = `Uploaded ${uploaded}, merged ${duplicates}, failed ${failed}.`;
-  return {
-    message,
-    uploaded,
-    duplicates,
-    failed,
-    items,
-  };
+  return createDocument({
+    file: payload.file,
+    roleIds: payload.roleIds,
+    effectiveDate: payload.effectiveDate,
+  });
 }
-
-
 

@@ -11,7 +11,9 @@ if settings.DATABASE_URL.startswith("postgresql"):
     # reduces stale-connection errors for long-running Celery tasks.
     engine_kwargs.update(
         {
-            "pool_recycle": 300,
+            "pool_recycle": settings.DB_POOL_RECYCLE_SECONDS,
+            "pool_size": settings.DB_POOL_SIZE,
+            "max_overflow": settings.DB_MAX_OVERFLOW,
             "connect_args": {
                 "keepalives": 1,
                 "keepalives_idle": 30,

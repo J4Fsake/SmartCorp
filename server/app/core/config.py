@@ -43,17 +43,75 @@ class Settings(BaseSettings):
     INGESTION_SLOT_ACQUIRE_TIMEOUT_SECONDS: int = 5
     INGESTION_RETRY_BASE_SECONDS: int = 15
     INGESTION_RETRY_MAX_SECONDS: int = 300
+    INGESTION_RETRY_MAX_ATTEMPTS: int = 3
+    INGESTION_MAX_FILE_SIZE_BYTES: int = 100 * 1024 * 1024
+    INGESTION_MAX_PAGE_COUNT: int = 200
+    INGESTION_MAX_CHUNK_COUNT: int = 4000
+    INGESTION_ALLOWED_MIME_TYPES: str = (
+        "application/pdf,"
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document,"
+        "text/plain,"
+        "text/markdown"
+    )
+    INGESTION_DEFAULT_ALLOWED_ROLES: str = "admin,analyst"
     INGESTION_DISTRIBUTED_LIMIT_ENABLED: bool = False
     INGESTION_DISTRIBUTED_MAX_CONCURRENCY: int = 4
     INGESTION_DISTRIBUTED_SLOT_TTL_SECONDS: int = 900
     INGESTION_DISTRIBUTED_COUNTER_KEY: str = "smartcope:ingestion:inflight"
     INGESTION_DISTRIBUTED_REDIS_URL: str | None = None
+    INGESTION_PRELOAD_MODELS: bool = True
+    INGESTION_MODEL_CACHE_DIR: str | None = None
+    INGESTION_ENABLE_ARTIFACT_STORAGE: bool = False
+    INGESTION_ENABLE_TABLE_EXTRACTION: bool = True
+    INGESTION_ENABLE_OCR: bool = True
+    INGESTION_ENABLE_TABLE_EXTRACTION_AUTO: bool = True
+    INGESTION_TABLE_SUMMARY_MAX_CALLS: int = 6
+    INGESTION_TABLE_SUMMARY_BATCH_SIZE: int = 3
+    INGESTION_TABLE_SUMMARY_MIN_TEXT_CHARS: int = 200
+    INGESTION_PHASE3_ENABLED: bool = False
+    INGESTION_DEBUG_MODE: bool = False
+    INGESTION_MAX_PAGES_PER_BATCH: int = 5
+    INGESTION_EMBED_BATCH_SIZE: int = 64
+    INGESTION_UPSERT_BATCH_SIZE: int = 64
+    INGESTION_STALE_PROCESSING_TIMEOUT_SECONDS: int = 1800
+    INGESTION_WATCHDOG_SCAN_BATCH_SIZE: int = 100
+    INGESTION_HEAVY_FILE_SIZE_BYTES_THRESHOLD: int = 15728640
+    INGESTION_HEAVY_PAGE_COUNT_THRESHOLD: int = 40
+    DB_POOL_RECYCLE_SECONDS: int = 180
+    DB_POOL_SIZE: int = 5
+    DB_MAX_OVERFLOW: int = 10
     DOCUMENTS_MAX_OFFSET: int = 10000
-    ROLE_MANAGER_ALLOWLIST: str = "admin"
+    ROLE_MANAGER_ALLOWLIST: str = "admin,manager"
     OPENAI_API_KEY: str | None = Field(
         default=None,
         validation_alias=AliasChoices("OPENAI_API_KEY", "OPENAI_KEY", "OpenAI_Key"),
     )
+    GEMINI_API_KEY: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "GEMINI_API_KEY",
+            "GEMINI_KEY",
+            "Gemini_Key",
+            "GOOGLE_API_KEY",
+        ),
+    )
+    GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-2"
+    GEMINI_EMBEDDING_OUTPUT_DIMENSIONALITY: int = 768
+    # Retry/backoff for transient Gemini embedding failures (429 rate-limit, 5xx, network).
+    # Non-retryable errors (e.g. depleted billing credits) fail fast regardless of these.
+    GEMINI_EMBEDDING_MAX_RETRIES: int = 5
+    GEMINI_EMBEDDING_RETRY_BASE_SECONDS: float = 2.0
+    GEMINI_EMBEDDING_RETRY_MAX_SECONDS: float = 60.0
+    # generateContent models. gemini-2.0-* were shut down 2026-06-01; use current replacements.
+    # Lightweight default (table summaries, query routing).
+    GEMINI_GENERATE_MODEL: str = "gemini-3.1-flash-lite"
+    # Heavier model for the final chatbot answer.
+    GEMINI_CHAT_MODEL: str = "gemini-3.5-flash"
+
+    @property
+    def gemini_embedding_model_resource(self) -> str:
+        model = self.GEMINI_EMBEDDING_MODEL.strip()
+        return model if model.startswith("models/") else f"models/{model}"
 
     @property
     def cors_origins_list(self) -> list[str]:
@@ -85,6 +143,43 @@ class Settings(BaseSettings):
             if role and str(role).strip()
         ]
         return normalized or ["admin"]
+
+    @staticmethod
+    def _parse_csv_or_json_list(raw: str, default: list[str]) -> list[str]:
+        value = (raw or "").strip()
+        if not value:
+            return default
+
+        candidates: list[str]
+        if value.startswith("[") and value.endswith("]"):
+            try:
+                parsed = json.loads(value)
+                candidates = [str(item) for item in parsed] if isinstance(parsed, list) else [value]
+            except json.JSONDecodeError:
+                candidates = [value]
+        else:
+            candidates = value.split(",")
+
+        normalized = [
+            " ".join(item.strip().lower().split())
+            for item in candidates
+            if item and str(item).strip()
+        ]
+        return normalized or default
+
+    @property
+    def ingestion_allowed_mime_types(self) -> list[str]:
+        return self._parse_csv_or_json_list(
+            self.INGESTION_ALLOWED_MIME_TYPES,
+            default=["application/pdf", "text/plain"],
+        )
+
+    @property
+    def ingestion_default_allowed_roles(self) -> list[str]:
+        return self._parse_csv_or_json_list(
+            self.INGESTION_DEFAULT_ALLOWED_ROLES,
+            default=["admin", "analyst"],
+        )
 
 
 @lru_cache

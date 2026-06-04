@@ -1,0 +1,490 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+import json
+from typing import Any, Literal, TypedDict
+from uuid import UUID
+
+from app.core.chatbot_contract import RetrievalContract
+from app.core.config import get_settings
+from app.prompts import (
+    CHATBOT_ANSWER_PROMPT,
+    CHATBOT_CLARIFY_PROMPT,
+    CHATBOT_FALLBACK_PROMPT,
+    CHATBOT_REWRITE_PROMPT,
+    CHATBOT_ROUTER_PROMPT,
+)
+
+
+class NodeState(str, Enum):
+    AUTH_CONTEXT_LOADER = "auth_context_loader"
+    INTENT_ROUTER = "intent_router"
+    CLARIFY_QUERY = "clarify_query"
+    RETRIEVAL = "retrieval"
+    RERANK = "rerank"
+    GRADE = "grade"
+    REWRITE_QUERY = "rewrite_query"
+    ANSWER = "answer"
+    FALLBACK_ANSWER = "fallback_answer"
+    SAVE_TURN = "save_turn"
+    TOOL_USE = "tool_use"
+    END = "end"
+
+
+class Route(str, Enum):
+    INFO_QUERY = "info_query"
+    ACTION_QUERY = "action_query"
+    CLARIFICATION_REQUIRED = "clarification_required"
+    REWRITE_REQUIRED = "rewrite_required"
+    FALLBACK = "fallback"
+
+
+class QueryAction(str, Enum):
+    CLARIFY = "clarify"
+    REWRITE = "rewrite"
+    RETRIEVE = "retrieve"
+    FALLBACK = "fallback"
+
+
+class RouterDecision(TypedDict, total=False):
+    action: str
+    confidence: float
+    language: str
+    reason: str
+
+
+class Grade(str, Enum):
+    YES = "yes"
+    NO = "no"
+    UNKNOWN = "unknown"
+
+
+class MessageItem(TypedDict, total=False):
+    role: Literal["user", "assistant", "system"]
+    content: str
+    created_at: str
+
+
+class RetrievedDocumentItem(TypedDict, total=False):
+    document_id: str
+    chunk_id: str
+    content: str
+    page: int
+    score: float
+    rerank_score: float
+    parent_id: str
+    order: int
+    effective_date: str
+    is_active: bool
+    role_allowed: list[str]
+
+
+class CitationItem(TypedDict, total=False):
+    citation_no: int
+    document_id: str
+    page_number: int
+    chunk_text: str
+    chunk_id: str
+    source_title: str
+
+
+class ChatState(TypedDict, total=False):
+    session_id: str
+    user_id: str
+    role_id: str
+    role_name: str
+    messages: list[MessageItem]
+    original_query: str
+    rewritten_query: str
+    active_query: str
+    current_query: str
+    retrieved_docs: list[RetrievedDocumentItem]
+    allowed_document_ids: list[str]
+    selected_version_cluster: dict[str, Any]
+    selected_chunks: list[RetrievedDocumentItem]
+    clean_context: str
+    resolution_reason: str
+    retry_count: int
+    route: str
+    intent: str
+    intent_confidence: float
+    language: str
+    needs_clarification: bool
+    needs_rewrite: bool
+    grade: str
+    citations: list[CitationItem]
+    answer: str
+    status: str
+    node_state: str
+    timestamp: str
+    retrieval_contract: dict[str, Any]
+    tool_name: str
+    tool_input: dict[str, Any]
+    tool_output: dict[str, Any]
+    error: str
+    fallback_reason: str
+    answer_metadata: dict[str, Any]
+
+
+@dataclass(slots=True)
+class LangGraphTransition:
+    node: NodeState
+    next_node: NodeState
+    reason: str
+
+
+@dataclass(slots=True)
+class LangGraphPlan:
+    """
+    Step 2 implementation: state machine + node transition design.
+
+    This module intentionally focuses on orchestration structure only.
+    Retrieval, reranking, answer generation, and persistence are handled in
+    later steps.
+    """
+
+    max_rewrite_retries: int = 3
+    transitions: list[LangGraphTransition] = field(default_factory=list)
+
+    def build_default_transitions(self) -> list[LangGraphTransition]:
+        return [
+            LangGraphTransition(
+                node=NodeState.AUTH_CONTEXT_LOADER,
+                next_node=NodeState.INTENT_ROUTER,
+                reason="Load authenticated user context and retrieval contract first.",
+            ),
+            LangGraphTransition(
+                node=NodeState.INTENT_ROUTER,
+                next_node=NodeState.CLARIFY_QUERY,
+                reason="Route ambiguous user questions to clarification before retrieval.",
+            ),
+            LangGraphTransition(
+                node=NodeState.INTENT_ROUTER,
+                next_node=NodeState.RETRIEVAL,
+                reason="Route normal information-seeking queries to retrieval.",
+            ),
+            LangGraphTransition(
+                node=NodeState.INTENT_ROUTER,
+                next_node=NodeState.TOOL_USE,
+                reason="Route action/system queries to tool execution.",
+            ),
+            LangGraphTransition(
+                node=NodeState.CLARIFY_QUERY,
+                next_node=NodeState.END,
+                reason="Return clarification question to user and end turn.",
+            ),
+            LangGraphTransition(
+                node=NodeState.RETRIEVAL,
+                next_node=NodeState.RERANK,
+                reason="Hybrid search must be followed by reranking.",
+            ),
+            LangGraphTransition(
+                node=NodeState.RERANK,
+                next_node=NodeState.GRADE,
+                reason="Rerank output should be graded before answering.",
+            ),
+            LangGraphTransition(
+                node=NodeState.GRADE,
+                next_node=NodeState.ANSWER,
+                reason="Adequate context can proceed to final answer.",
+            ),
+            LangGraphTransition(
+                node=NodeState.GRADE,
+                next_node=NodeState.REWRITE_QUERY,
+                reason="Insufficient context should trigger query rewrite.",
+            ),
+            LangGraphTransition(
+                node=NodeState.REWRITE_QUERY,
+                next_node=NodeState.RETRIEVAL,
+                reason="Rewrite query and try retrieval again.",
+            ),
+            LangGraphTransition(
+                node=NodeState.REWRITE_QUERY,
+                next_node=NodeState.FALLBACK_ANSWER,
+                reason="Stop after retry budget is exhausted.",
+            ),
+            LangGraphTransition(
+                node=NodeState.TOOL_USE,
+                next_node=NodeState.ANSWER,
+                reason="Tool execution can feed the final answer.",
+            ),
+            LangGraphTransition(
+                node=NodeState.ANSWER,
+                next_node=NodeState.SAVE_TURN,
+                reason="Persist final answer and citations.",
+            ),
+            LangGraphTransition(
+                node=NodeState.FALLBACK_ANSWER,
+                next_node=NodeState.SAVE_TURN,
+                reason="Persist fallback response and audit trail.",
+            ),
+            LangGraphTransition(
+                node=NodeState.SAVE_TURN,
+                next_node=NodeState.END,
+                reason="Conversation turn is complete.",
+            ),
+        ]
+
+    def build_state_template(
+        self,
+        *,
+        session_id: str,
+        user_id: str,
+        role_id: str | None,
+        role_name: str,
+        current_query: str,
+        retrieval_contract: RetrievalContract,
+    ) -> ChatState:
+        now_utc = datetime.now(timezone.utc).isoformat()
+        return ChatState(
+            session_id=session_id,
+            user_id=user_id,
+            role_id=role_id or "",
+            role_name=role_name,
+            messages=[],
+            original_query=current_query,
+            rewritten_query="",
+            active_query=current_query,
+            current_query=current_query,
+            retrieved_docs=[],
+            allowed_document_ids=[str(doc_id) for doc_id in retrieval_contract.allowed_document_ids],
+            selected_version_cluster={},
+            selected_chunks=[],
+            clean_context="",
+            resolution_reason="",
+            retry_count=0,
+            route=Route.INFO_QUERY.value,
+            intent="info_query",
+            intent_confidence=0.0,
+            language="unknown",
+            needs_clarification=False,
+            needs_rewrite=False,
+            grade=Grade.UNKNOWN.value,
+            citations=[],
+            answer="",
+            status="initialized",
+            node_state=NodeState.AUTH_CONTEXT_LOADER.value,
+            timestamp=now_utc,
+            retrieval_contract={
+                "user_id": str(retrieval_contract.user_id),
+                "role_id": str(retrieval_contract.role_id) if retrieval_contract.role_id else None,
+                "role_name": retrieval_contract.role_name,
+                "allowed_document_ids": [str(doc_id) for doc_id in retrieval_contract.allowed_document_ids],
+                "now_utc": retrieval_contract.now_utc.isoformat(),
+            },
+        )
+
+
+def init_chat_state(
+    *,
+    session_id: str,
+    user_id: str,
+    role_id: UUID | str | None,
+    role_name: str,
+    current_query: str,
+    retrieval_contract: RetrievalContract,
+) -> ChatState:
+    plan = LangGraphPlan()
+    return plan.build_state_template(
+        session_id=session_id,
+        user_id=str(user_id),
+        role_id=str(role_id) if role_id else None,
+        role_name=role_name,
+        current_query=current_query,
+        retrieval_contract=retrieval_contract,
+    )
+
+
+def router_node(state: ChatState) -> ChatState:
+    """
+    LLM-assisted router with structured decision output.
+    """
+    query = (state.get("active_query") or state.get("current_query") or "").strip()
+    if not query:
+        state["route"] = Route.FALLBACK.value
+        state["intent"] = Route.FALLBACK.value
+        state["needs_clarification"] = False
+        state["needs_rewrite"] = False
+        state["intent_confidence"] = 0.0
+        state["language"] = "unknown"
+        state["status"] = "empty_query"
+        state["node_state"] = NodeState.FALLBACK_ANSWER.value
+        return state
+
+    decision = _classify_query_with_llm(query)
+    action = str(decision.get("action", QueryAction.RETRIEVE.value) or QueryAction.RETRIEVE.value)
+    confidence = float(decision.get("confidence", 0.0) or 0.0)
+    language = str(decision.get("language", "unknown") or "unknown")
+    reason = str(decision.get("reason", "") or "")
+
+    state["language"] = language
+    state["intent_confidence"] = confidence
+    state["answer_metadata"] = {**(state.get("answer_metadata", {}) or {}), "router_reason": reason}
+
+    if action == QueryAction.CLARIFY.value:
+        state["route"] = Route.CLARIFICATION_REQUIRED.value
+        state["intent"] = Route.CLARIFICATION_REQUIRED.value
+        state["needs_clarification"] = True
+        state["needs_rewrite"] = False
+        state["status"] = "needs_clarification"
+        state["node_state"] = NodeState.CLARIFY_QUERY.value
+    elif action == QueryAction.REWRITE.value:
+        state["route"] = Route.REWRITE_REQUIRED.value
+        state["intent"] = Route.REWRITE_REQUIRED.value
+        state["needs_clarification"] = False
+        state["needs_rewrite"] = True
+        state["status"] = "rewrite_required"
+        state["node_state"] = NodeState.REWRITE_QUERY.value
+    elif action == QueryAction.FALLBACK.value or confidence < 0.2:
+        state["route"] = Route.FALLBACK.value
+        state["intent"] = Route.FALLBACK.value
+        state["needs_clarification"] = False
+        state["needs_rewrite"] = False
+        state["status"] = "router_fallback"
+        state["node_state"] = NodeState.FALLBACK_ANSWER.value
+    else:
+        state["route"] = Route.INFO_QUERY.value
+        state["intent"] = Route.INFO_QUERY.value
+        state["needs_clarification"] = False
+        state["needs_rewrite"] = False
+        state["status"] = "info_routed"
+        state["node_state"] = NodeState.RETRIEVAL.value
+
+    return state
+
+
+def clarify_query_node(state: ChatState) -> ChatState:
+    """
+    Prepare a clarification question instead of retrieving too early.
+    """
+    state["status"] = "clarification_generated"
+    state["node_state"] = NodeState.END.value
+    state["answer"] = CHATBOT_CLARIFY_PROMPT
+    return state
+
+
+
+def _classify_query_with_llm(query: str) -> RouterDecision:
+    try:
+        from app.services.gemini_client import gemini_generate_content, GeminiError
+        prompt = f"{CHATBOT_ROUTER_PROMPT}\n\nQuery: {query}"
+        raw_text = gemini_generate_content(
+            prompt=prompt,
+            temperature=0.0,
+            system_instruction="Return only strict JSON.",
+        )
+        raw_text = raw_text.strip()
+        if raw_text.startswith("```"):
+            raw_text = raw_text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+        data = json.loads(raw_text or "{}")
+        if not isinstance(data, dict):
+            return _classify_query_fallback(query)
+        return {
+            "action": str(data.get("action", QueryAction.RETRIEVE.value)),
+            "confidence": float(data.get("confidence", 0.0) or 0.0),
+            "language": str(data.get("language", "unknown") or "unknown"),
+            "reason": str(data.get("reason", "") or ""),
+        }
+    except Exception:
+        return _classify_query_fallback(query)
+
+
+
+def _classify_query_fallback(query: str) -> RouterDecision:
+    normalized = " ".join(query.lower().split())
+    token_count = len(normalized.split())
+    rewrite_markers = ["plz", "pls", "policyy", "comapny", "polciy", "contsact", "explane", "relevent"]
+    ambiguous_markers = ["help", "unclear", "not sure", "please clarify", "what do you mean", "huh", "this", "that", "it"]
+    action_markers = ["create", "update", "delete", "export", "send", "approve", "generate report", "schedule", "trigger"]
+
+    if not normalized:
+        return {"action": QueryAction.FALLBACK.value, "confidence": 0.0, "language": "unknown", "reason": "empty_query"}
+    if len(normalized) < 4 or normalized in {"it", "this", "that"} or any(marker in normalized for marker in ambiguous_markers):
+        return {"action": QueryAction.CLARIFY.value, "confidence": 0.6, "language": "unknown", "reason": "ambiguous_query"}
+    if any(marker in normalized for marker in action_markers):
+        return {"action": QueryAction.FALLBACK.value, "confidence": 0.4, "language": "unknown", "reason": "action_query_not_supported"}
+    if token_count >= 2 and any(marker in normalized for marker in rewrite_markers):
+        return {"action": QueryAction.REWRITE.value, "confidence": 0.8, "language": "unknown", "reason": "noisy_query"}
+    return {"action": QueryAction.RETRIEVE.value, "confidence": 0.7, "language": "unknown", "reason": "ready_for_retrieval"}
+
+
+def retrieval_node(state: ChatState) -> ChatState:
+    """
+    Retrieval node placeholder.
+
+    Step 2 only defines orchestration. Real retrieval will be implemented in
+    the next step using the retrieval contract and Qdrant filters.
+    """
+    state["status"] = "retrieval_pending"
+    state["node_state"] = NodeState.RERANK.value
+    return state
+
+
+def rerank_node(state: ChatState) -> ChatState:
+    state["status"] = "rerank_pending"
+    state["node_state"] = NodeState.GRADE.value
+    return state
+
+
+def grade_documents_node(state: ChatState) -> ChatState:
+    state["status"] = "grading_pending"
+    state["grade"] = Grade.UNKNOWN.value
+    state["node_state"] = NodeState.REWRITE_QUERY.value
+    return state
+
+
+def rewrite_query_node(state: ChatState) -> ChatState:
+    """
+    Rewrite the query only when retrieval quality is insufficient or the router
+    marked the query as rewrite-required.
+    """
+    retry_count = int(state.get("retry_count", 0)) + 1
+    state["retry_count"] = retry_count
+
+    if retry_count > 3:
+        state["node_state"] = NodeState.FALLBACK_ANSWER.value
+        state["status"] = "rewrite_budget_exhausted"
+        state["fallback_reason"] = "rewrite_budget_exhausted"
+        return state
+
+    original_query = state.get("original_query") or state.get("current_query", "")
+    active_query = state.get("active_query") or state.get("current_query", "")
+    rewritten_query = f"{active_query} relevant policy current version"
+    state["rewritten_query"] = rewritten_query
+    state["active_query"] = rewritten_query
+    state["current_query"] = rewritten_query
+    state["needs_rewrite"] = False
+    state["status"] = "query_rewritten"
+    state["node_state"] = NodeState.RETRIEVAL.value
+    state["answer_metadata"] = {
+        "original_query": original_query,
+        "rewritten_query": rewritten_query,
+        "prompt": CHATBOT_REWRITE_PROMPT,
+    }
+    return state
+
+
+def tool_use_node(state: ChatState) -> ChatState:
+    state["status"] = "tool_execution_pending"
+    state["node_state"] = NodeState.ANSWER.value
+    return state
+
+
+def answer_node(state: ChatState) -> ChatState:
+    state["status"] = "answer_pending"
+    state["node_state"] = NodeState.END.value
+    return state
+
+
+def fallback_answer_node(state: ChatState) -> ChatState:
+    state["status"] = "fallback_pending"
+    state["node_state"] = NodeState.END.value
+    return state
+
+
+def save_to_db_node(state: ChatState) -> ChatState:
+    state["status"] = "persist_pending"
+    state["node_state"] = NodeState.END.value
+    return state

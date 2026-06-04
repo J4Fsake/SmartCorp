@@ -31,12 +31,17 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "8001:8000"
     env_file:
+      - ./server/.env
       - ./.env.docker
     environment:
       QDRANT_HOST: http://qdrant:6333
       CORS_ORIGINS: http://localhost:3000,http://localhost:3001
+    volumes:
+      - ./server/app:/app/app
+      - ./server/.env:/app/.env:ro
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
     depends_on:
       redis:
         condition: service_healthy
@@ -52,13 +57,17 @@ services:
       timeout: 5s
       retries: 10
 
-  worker:
+  worker-heavy:
     image: smartcope-backend:local
     restart: unless-stopped
     env_file:
+      - ./server/.env
       - ./.env.docker
     environment:
       QDRANT_HOST: http://qdrant:6333
+    volumes:
+      - ./server/app:/app/app
+      - ./server/.env:/app/.env:ro
     command:
       [
         "celery",
@@ -67,7 +76,11 @@ services:
         "worker",
         "--loglevel=info",
         "-Q",
-        "ingestion",
+        "ingestion_heavy",
+        "--concurrency=1",
+        "--prefetch-multiplier=1",
+        "--max-tasks-per-child=5",
+        "--max-memory-per-child=2000000",
       ]
     depends_on:
       redis:
@@ -75,15 +88,98 @@ services:
       qdrant:
         condition: service_healthy
 
+  worker-light:
+    image: smartcope-backend:local
+    restart: unless-stopped
+    env_file:
+      - ./server/.env
+      - ./.env.docker
+    environment:
+      QDRANT_HOST: http://qdrant:6333
+    volumes:
+      - ./server/app:/app/app
+      - ./server/.env:/app/.env:ro
+    command:
+      [
+        "celery",
+        "-A",
+        "app.core.celery_app.celery_app",
+        "worker",
+        "--loglevel=info",
+        "-Q",
+        "ingestion_light",
+        "--concurrency=2",
+        "--prefetch-multiplier=1",
+        "--max-tasks-per-child=5",
+      ]
+    depends_on:
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+
+  worker-maintenance:
+    image: smartcope-backend:local
+    restart: unless-stopped
+    env_file:
+      - ./server/.env
+      - ./.env.docker
+    volumes:
+      - ./server/app:/app/app
+      - ./server/.env:/app/.env:ro
+    command:
+      [
+        "celery",
+        "-A",
+        "app.core.celery_app.celery_app",
+        "worker",
+        "--loglevel=info",
+        "-Q",
+        "maintenance",
+        "--concurrency=1",
+        "--prefetch-multiplier=1",
+        "--max-tasks-per-child=5",
+      ]
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  beat:
+    image: smartcope-backend:local
+    restart: unless-stopped
+    env_file:
+      - ./server/.env
+      - ./.env.docker
+    volumes:
+      - ./server/app:/app/app
+      - ./server/.env:/app/.env:ro
+    command:
+      [
+        "celery",
+        "-A",
+        "app.core.celery_app.celery_app",
+        "beat",
+        "--loglevel=info",
+      ]
+    depends_on:
+      redis:
+        condition: service_healthy
+
   client:
     build:
       context: ./client
       dockerfile: Dockerfile
+      target: dev
       args:
-        NEXT_PUBLIC_API_BASE_URL: http://localhost:8000/api
+        NEXT_PUBLIC_API_BASE_URL: http://localhost:8001/api
     restart: unless-stopped
     ports:
       - "3000:3000"
+    volumes:
+      - ./client:/app
+      - client_node_modules:/app/node_modules
+      - client_next:/app/.next
+    command: ["pnpm", "dev", "-H", "0.0.0.0", "-p", "3000"]
     depends_on:
       server:
         condition: service_healthy
@@ -101,3 +197,5 @@ services:
 
 volumes:
   qdrant_data:
+  client_node_modules:
+  client_next:

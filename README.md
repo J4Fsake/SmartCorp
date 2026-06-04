@@ -61,11 +61,15 @@ Chạy từ thư mục gốc dự án `SmartCope`.
 cp .env.docker.example .env.docker
 ```
 
-2. Cập nhật các biến bắt buộc trong `.env.docker`:
+2. Cập nhật các biến bắt buộc trong `.env.docker` và `server/.env`:
 * `DATABASE_URL`
 * `JWT_ACCESS_SECRET`
 * `JWT_REFRESH_SECRET`
+* `GEMINI_API_KEY` (ingestion summaries + embeddings; hỗ trợ key `AIza...` hoặc `AQ....`)
+* Dense embeddings dùng `gemini-embedding-2` (768 dims, cấu hình trong `server/.env` qua `GEMINI_EMBEDDING_*`). Sau khi đổi model, cần **re-ingest** tài liệu và có thể recreate Qdrant collection.
 * `OPENAI_API_KEY` (nếu dùng tính năng LLM)
+
+Workers đọc `server/.env` qua Docker (`env_file` + mount). Đặt `GEMINI_API_KEY` trong `server/.env` là đủ cho ingestion.
 
 3. Khởi động toàn bộ services:
 ```bash

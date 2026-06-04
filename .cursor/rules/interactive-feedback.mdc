@@ -1,0 +1,13 @@
+---
+alwaysApply: true
+---
+HUMAN-IN-THE-LOOP INTERACTIVE FEEDBACK RULES
+To prevent wrong implementations and keep the developer aligned, you MUST use the Interactive Feedback MCP tool to pause and prompt the user.
+
+WHEN TO CALL THE MCP:
+Blockers & Uncertainty: During execution of /opsx:apply , if you find any instruction in tasks.md or design.md is ambiguous, conflicts with existing code, or deviates from docs/database_schema.md, you MUST STOP coding immediately. Do not guess. Call the MCP tool interactive_feedback to ask the user for clarification.
+
+Step Completion: Whenever you complete a major block of tasks (e.g., finishing a migration or completing an API endpoint), call the MCP to present a summary of what you did and ask if the user wants to review or run tests.
+
+Request Finalization: Before marking the entire user request or a change proposal as "Done", you MUST call the MCP tool.
+

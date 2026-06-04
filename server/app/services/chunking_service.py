@@ -1,36 +1,40 @@
-import uuid
 import json
-from openai import OpenAI
+import os
+import uuid
+from contextlib import contextmanager
+from threading import BoundedSemaphore
 from typing import List, Optional
 from unstructured.partition.pdf import partition_pdf
 from unstructured.chunking.title import chunk_by_title
 
+from functools import lru_cache
+
+from app.core.config import get_settings
 from app.core.prompt import SearchableDescriptionPrompts
-from app.services.cloudflare_service import CloudflareR2Service
+from app.services.gemini_client import GeminiError, gemini_generate_content
+
+
+_SETTINGS = get_settings()
+_MODEL_CACHE_DIR = _SETTINGS.INGESTION_MODEL_CACHE_DIR
+_EXTRACT_SEMAPHORE = BoundedSemaphore(max(1, _SETTINGS.INGESTION_MAX_LOCAL_CONCURRENCY))
+
+
+@lru_cache(maxsize=1)
+def _table_summary_prompt_prefix() -> str:
+    return (
+        "Create a concise searchable description for the following content. "
+        "Preserve key entities, numbers, labels, and units. Keep output under 120 words."
+    )
 
 
 class ChunkingService:
-    def __init__(self, client: OpenAI, min_element_length: int = 100, use_hard_max_length_characters: bool = True, verbose=True):
-        self.client = client
+    def __init__(self, client=None, min_element_length: int = 100, use_hard_max_length_characters: bool = True, verbose=True):
+        self.client = client  # kept for backward compatibility; not used for summarisation
         self.min_element_length = min_element_length
         self.use_hard_max_length_characters = use_hard_max_length_characters
         self.split_character = '<<SPLIT>>'
         self.verbose = verbose
-        self.cloudflare_service: Optional[CloudflareR2Service] = None
-        self.upload_enabled = False
-        self._init_cloudflare_upload()
-
-    def _init_cloudflare_upload(self):
-        try:
-            self.cloudflare_service = CloudflareR2Service()
-            self.upload_enabled = True
-            if self.verbose:
-                print("Cloudflare R2 upload is enabled")
-        except Exception as e:
-            self.upload_enabled = False
-            self.cloudflare_service = None
-            if self.verbose:
-                print(f"Cloudflare R2 upload disabled on startup: {e}")
+        self.model_cache_dir = _MODEL_CACHE_DIR
 
     def _build_asset_key(
         self,
@@ -45,85 +49,46 @@ class ChunkingService:
         unique_suffix = uuid.uuid4().hex[:8]
         return f"{kind}/{safe_doc_part}/chunk_{chunk_index}_{asset_index}_{unique_suffix}.{extension}"
 
-    def _upload_tables_to_cloudflare(
-        self,
-        tables: List[str],
-        chunk_index: int,
-        document_id: Optional[str] = None,
-    ) -> List[str]:
-        if not self.upload_enabled or not self.cloudflare_service:
-            return []
+    @contextmanager
+    def _extraction_guard(self):
+        acquired = _EXTRACT_SEMAPHORE.acquire(timeout=max(1, _SETTINGS.INGESTION_SLOT_ACQUIRE_TIMEOUT_SECONDS))
+        if not acquired:
+            raise RuntimeError("ingestion extraction concurrency limit reached")
+        try:
+            yield
+        finally:
+            _EXTRACT_SEMAPHORE.release()
 
-        uploaded_urls = []
-        for table_idx, table_html in enumerate(tables):
-            if not table_html:
-                continue
-
-            try:
-                object_key = self._build_asset_key(
-                    kind="tables",
-                    chunk_index=chunk_index,
-                    asset_index=table_idx,
-                    extension="html",
-                    document_id=document_id,
-                )
-                table_url = self.cloudflare_service.upload_html_table(
-                    table_html,
-                    filename=object_key,
-                )
-                uploaded_urls.append(table_url)
-            except Exception as e:
-                if self.verbose:
-                    print(f"Table upload failed at chunk {chunk_index}, index {table_idx}: {e}")
-
-        return uploaded_urls
-
-    def _upload_images_to_cloudflare(
-        self,
-        images: List[str],
-        chunk_index: int,
-        document_id: Optional[str] = None,
-    ) -> List[str]:
-        if not self.upload_enabled or not self.cloudflare_service:
-            return []
-
-        uploaded_urls = []
-        for image_idx, image_b64 in enumerate(images):
-            if not image_b64:
-                continue
-
-            try:
-                object_key = self._build_asset_key(
-                    kind="images",
-                    chunk_index=chunk_index,
-                    asset_index=image_idx,
-                    extension="png",
-                    document_id=document_id,
-                )
-                image_url = self.cloudflare_service.upload_image_from_base64(
-                    image_b64,
-                    filename=object_key,
-                )
-                uploaded_urls.append(image_url)
-            except Exception as e:
-                if self.verbose:
-                    print(f"Image upload failed at chunk {chunk_index}, index {image_idx}: {e}")
-
-        return uploaded_urls
-
-
-    def _partition_document(self, file_path: str):
+    def _partition_document(self, file_input, filename: str | None = None):
         """Extract elements from PDF using unstructured"""
+        label = filename or getattr(file_input, "name", "in-memory.pdf")
         if self.verbose:
-            print(f"Partitioning document: {file_path}")
-        
-        elements = partition_pdf(
-            filename=file_path,  # Path to your PDF file
-            strategy="hi_res", # Use the most accurate (but slower) processing method of extraction
-            infer_table_structure=True, # Keep tables as structured HTML, not jumbled text
-            extract_image_block_types=["Image"], # Grab images found in the PDF
-            extract_image_block_to_payload=True # Store images as base64 data you can actually use
-        )
+            print(f"Partitioning document: {label}")
+
+        infer_tables = _SETTINGS.INGESTION_ENABLE_TABLE_EXTRACTION
+        extract_ocr = _SETTINGS.INGESTION_ENABLE_OCR
+        extract_image_block_types = ["Image"] if extract_ocr else []
+
+        # Fast-path: for text-first ingestion, avoid expensive hi_res table pipeline
+        # unless table extraction is explicitly required.
+        strategy = "hi_res" if infer_tables else "fast"
+
+        with self._extraction_guard():
+            elements = partition_pdf(
+                file=file_input,
+                strategy=strategy,
+                infer_table_structure=infer_tables,
+                extract_image_block_types=extract_image_block_types,
+                extract_image_block_to_payload=False,
+            )
+
+        table_count = sum(1 for element in elements if getattr(element, "category", None) == "Table")
+        image_count = sum(1 for element in elements if getattr(element, "category", None) == "Image")
+        ocr_count = sum(1 for element in elements if getattr(element, "category", None) == "OCRText")
+        if self.verbose:
+            print(
+                f"Extraction counts: tables={table_count}, images={image_count}, ocr={ocr_count}"
+            )
 
         for element in elements:
             if hasattr(element, "text"):
@@ -132,7 +97,12 @@ class ChunkingService:
         if self.verbose:
             print(f"Extracted {len(elements)} elements")
 
-        return elements
+        return {
+            "elements": elements,
+            "table_count": table_count,
+            "image_count": image_count,
+            "ocr_count": ocr_count,
+        }
     
     def _create_chunks_by_title(self, elements):
         """Create chunks using title-based strategy"""
@@ -146,7 +116,7 @@ class ChunkingService:
 
         for el in filtered_elements:
             if el.category in ("Table", "Image"):
-                el.text = ""
+                el.text = el.text or ""
 
 
         max_characters = 3000
@@ -177,9 +147,13 @@ class ChunkingService:
         content_data = {
             'text': chunk.text,
             'page_number': metadata.get('page_number'),
+            'file_url': metadata.get('file_url') or metadata.get('filename') or metadata.get('source') or metadata.get('url'),
             'tables': [],
             'images': [],
-            'types': ['text']
+            'types': ['text'],
+            'table_count': 0,
+            'image_count': 0,
+            'ocr_count': 0,
         }
         
         if hasattr(chunk, 'metadata') and hasattr(chunk.metadata, 'orig_elements'):
@@ -188,56 +162,76 @@ class ChunkingService:
                 
                 if element_type == 'Table':
                     content_data['types'].append('table')
+                    content_data['table_count'] += 1
                     table_html = getattr(element.metadata, 'text_as_html', element.text)
-                    content_data['tables'].append(table_html)
+                    if table_html:
+                        content_data['tables'].append(str(table_html)[:2000])
                 
                 elif element_type == 'Image':
-                    if hasattr(element, 'metadata') and hasattr(element.metadata, 'image_base64'):
-                        content_data['types'].append('image')
-                        content_data['images'].append(element.metadata.image_base64)
+                    content_data['types'].append('image')
+                    content_data['image_count'] += 1
+                elif element_type == 'OCRText':
+                    content_data['types'].append('ocr')
+                    content_data['ocr_count'] += 1
         
         content_data['types'] = list(set(content_data['types']))
         return content_data
 
 
-    def _create_ai_enhanced_summary(self, text: str, tables: List[str], images: List[str]) -> str:
-        try:
+    def _create_ai_enhanced_summaries_batch(self, items: List[dict]) -> List[str]:
+        if not items:
+            return []
+
+        prompt_lines = [_table_summary_prompt_prefix()]
+        for idx, item in enumerate(items, start=1):
+            text = item.get("text", "")
+            tables = item.get("tables", [])
+            images = item.get("images", [])
             prompt_text = SearchableDescriptionPrompts.build_prompt_text(text, tables, images)
+            prompt_lines.append(f"\n### ITEM {idx}\n{prompt_text}")
 
-            content = [
-                {
-                    "type": "input_text",
-                    "text": prompt_text
-                }
-            ]
+        prompt_lines.append(
+            "\nReturn strict JSON array with same length. "
+            "Each entry must be: {\"summary\": \"...\"}."
+        )
 
-            for image_base64 in images:
-                content.append({
-                    "type": "input_image",
-                    "image_url": f"data:image/jpeg;base64,{image_base64}"
-                })
+        prompt_text_full = "\n".join(prompt_lines)
 
-            response = self.client.responses.create(
-                model="gpt-4.1",
-                input=[
-                    {
-                        "role": "user",
-                        "content": content
-                    }
-                ],
-                temperature=0
+        try:
+            raw_text = gemini_generate_content(
+                prompt=prompt_text_full,
+                temperature=0.0,
             )
+            # Strip markdown code fences if present
+            raw_text = raw_text.strip()
+            if raw_text.startswith("```"):
+                raw_text = raw_text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
 
-            return response.output_text
-
+            parsed = json.loads(raw_text)
+            if not isinstance(parsed, list) or len(parsed) != len(items):
+                raise ValueError("invalid summary batch output shape")
+            output: List[str] = []
+            for i, row in enumerate(parsed):
+                if isinstance(row, dict) and isinstance(row.get("summary"), str):
+                    output.append(row["summary"])
+                else:
+                    fallback = items[i].get("text", "")
+                    output.append(fallback[:300])
+            return output
         except Exception as e:
-            print(f"AI summary failed: {e}")
-            summary = f"{text[:300]}..."
-            if tables:
-                summary += f" [Contains {len(tables)} table(s)]"
-            if images:
-                summary += f" [Contains {len(images)} image(s)]"
-            return summary
+            print(f"AI summary batch failed: {e}")
+            fallbacks: List[str] = []
+            for item in items:
+                text = item.get("text", "")
+                tables = item.get("tables", [])
+                images = item.get("images", [])
+                summary = f"{text[:300]}..."
+                if tables:
+                    summary += f" [Contains {len(tables)} table(s)]"
+                if images:
+                    summary += f" [Contains {len(images)} image(s)]"
+                fallbacks.append(summary)
+            return fallbacks
 
 
     def _summarise_chunks(self, chunks, document_id: Optional[str] = None):
@@ -245,51 +239,70 @@ class ChunkingService:
             print('Summary Chunks...')
 
         documents = []
-        
+        summary_candidates: List[dict] = []
+        summary_candidate_indexes: List[int] = []
+
         for i, chunk in enumerate(chunks):
             content_data = self._separate_content_types(chunk)
-            table_urls = self._upload_tables_to_cloudflare(
-                content_data['tables'],
-                i,
-                document_id=document_id,
+
+            should_call_llm = (
+                (content_data['tables'] or content_data['image_count'])
+                and len(content_data.get('text', '')) >= _SETTINGS.INGESTION_TABLE_SUMMARY_MIN_TEXT_CHARS
             )
-            image_urls = self._upload_images_to_cloudflare(
-                content_data['images'],
-                i,
-                document_id=document_id,
-            )
-            
-            
-            if content_data['tables'] or content_data['images']:
-                try:
-                    enhanced_content = self._create_ai_enhanced_summary(
-                        content_data['text'],
-                        content_data['tables'], 
-                        content_data['images']
-                    )
-                except Exception as e:
-                    print(f"AI summary failed: {e}")
-                    enhanced_content = content_data['text']
+
+            if should_call_llm and len(summary_candidates) < _SETTINGS.INGESTION_TABLE_SUMMARY_MAX_CALLS:
+                summary_candidates.append({
+                    "text": content_data['text'],
+                    "tables": content_data['tables'],
+                    "images": [],
+                })
+                summary_candidate_indexes.append(i)
+                enhanced_content = None
             else:
                 enhanced_content = content_data['text']
-            
+
+            block_source_type = 'table' if content_data['tables'] else ('figure' if content_data['image_count'] else ('ocr' if content_data['ocr_count'] else 'text'))
             doc = {
                 "page_content": enhanced_content,
                 "metadata": {
                     "original_content": json.dumps({
                         "type": content_data['types'],
+                        "file_url": content_data['file_url'],
                         "page": content_data['page_number'],
                         "raw_text": content_data['text'],
                         "tables_html": content_data['tables'],
-                        "images_base64": content_data['images'],
-                        "table_urls": table_urls,
-                        "image_urls": image_urls,
+                        "images_base64": [],
+                        "table_urls": [],
+                        "image_urls": [],
+                        "table_count": content_data['table_count'],
+                        "image_count": content_data['image_count'],
+                        "ocr_count": content_data['ocr_count'],
+                        "source_type": block_source_type,
+                        "confidence": 0.9 if content_data['tables'] or content_data['image_count'] or content_data['ocr_count'] else 1.0,
+                        "source_hash": None,
+                        "bbox": None,
                     })
                 }
             }
             
             documents.append(doc)
-        
+
+        if summary_candidates:
+            batch_size = max(1, _SETTINGS.INGESTION_TABLE_SUMMARY_BATCH_SIZE)
+            offset = 0
+            while offset < len(summary_candidates):
+                batch = summary_candidates[offset:offset + batch_size]
+                summaries = self._create_ai_enhanced_summaries_batch(batch)
+                for j, summary in enumerate(summaries):
+                    idx = summary_candidate_indexes[offset + j]
+                    documents[idx]["page_content"] = summary
+                offset += batch_size
+
+        for doc in documents:
+            if doc["page_content"] is None:
+                original_content = json.loads(doc["metadata"]["original_content"])
+                doc["page_content"] = original_content.get("raw_text", "")
+
         print(f"Processed {len(documents)} chunks")
         return documents
 
@@ -319,6 +332,7 @@ class ChunkingService:
         split_texts = self._merge_short_texts(split_texts)
 
         page = int(original_content.get('page', 0) or 0)
+        file_url = original_content.get('file_url')
         parent_id = str(uuid.uuid4())
         order = 0
         title = split_texts[0]
@@ -332,9 +346,11 @@ class ChunkingService:
                 'title': title,
                 'text': text,
                 'type': 'text',
+                'file_url': file_url,
                 'page': page,
                 'parent_id': parent_id,
                 'order': order,
+                'chunk_id': f"{parent_id}:{order}",
             }
 
             small_chunks.append(chunk)
@@ -345,10 +361,15 @@ class ChunkingService:
                 'title': title,
                 'text': page_content,
                 'type': 'table',
+                'file_url': file_url,
                 'page': page,
                 'parent_id': parent_id,
                 'order': order,
+                'chunk_id': f"{parent_id}:{order}",
                 'raw_table': table_html,
+                'source_type': 'table',
+                'evidence_kind': 'table',
+                'confidence': 0.9,
             }
             if table_urls:
                 chunk['table_url'] = table_urls[0]
@@ -359,10 +380,14 @@ class ChunkingService:
                 'title': title,
                 'text': page_content,
                 'type': 'image',
+                'file_url': file_url,
                 'page': page,
                 'parent_id': parent_id,
                 'order': order,
-                'image_b64': image_base64,
+                'chunk_id': f"{parent_id}:{order}",
+                'source_type': 'figure',
+                'evidence_kind': 'figure',
+                'confidence': 0.75,
             }
             if image_urls:
                 chunk['image_url'] = image_urls[0]
@@ -382,8 +407,8 @@ class ChunkingService:
 
         return result
 
-    def partition_document(self, file_path: str):
-        return self._partition_document(file_path)
+    def partition_document(self, file_input, filename: str | None = None):
+        return self._partition_document(file_input, filename=filename)
 
     def create_chunks_by_title(self, elements):
         return self._create_chunks_by_title(elements)
