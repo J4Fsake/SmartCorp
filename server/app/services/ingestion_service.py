@@ -387,7 +387,7 @@ class IngestionService:
             annotated_chunks=annotated_chunks,
             correlation_id=correlation_id,
         )
-        del all_chunks, processed_chunks, chunks, elements, annotated_chunks
+        del all_chunks, processed_chunks, chunks, elements
         gc.collect()
 
         if self.verbose:

@@ -20,7 +20,6 @@ import {
   listDocuments,
   listRoles,
   getIngestionJob,
-  retryDocumentIngestion,
   type DocumentRecord,
   type DocumentStatus,
   type RoleOption,
@@ -106,7 +105,6 @@ export function DocumentTable() {
   const [openPopoverId, setOpenPopoverId] = useState<string | null>(null);
   const [draftRoleIds, setDraftRoleIds] = useState<string[]>([]);
   const [savingPermissions, setSavingPermissions] = useState(false);
-  const [retryingId, setRetryingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const roleNameById = useMemo(() => {
@@ -226,23 +224,6 @@ export function DocumentTable() {
       setError(saveError instanceof Error ? saveError.message : 'Failed to update permissions.');
     } finally {
       setSavingPermissions(false);
-    }
-  };
-
-  const handleRetry = async (documentId: string) => {
-    setRetryingId(documentId);
-    try {
-      const currentDocument = documents.find((doc) => doc.id === documentId);
-      const jobId = currentDocument?.latest_job?.job_id;
-      if (!jobId) {
-        throw new Error('No ingestion job available for retry.');
-      }
-      await retryDocumentIngestion(jobId);
-      await loadDocuments();
-    } catch (retryError) {
-      setError(retryError instanceof Error ? retryError.message : 'Failed to retry ingestion.');
-    } finally {
-      setRetryingId(null);
     }
   };
 
@@ -449,18 +430,12 @@ export function DocumentTable() {
                     <td className="px-6 py-4 text-right">
                       <div className="flex items-center justify-end gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
                         {doc.status === 'failed' ? (
-                          <button
-                            className="p-2 hover:bg-slate-100 rounded-lg text-outline disabled:opacity-50"
-                            onClick={() => void handleRetry(doc.id)}
-                            disabled={retryingId === doc.id}
-                            title="Retry ingestion"
+                          <span
+                            className="p-2 rounded-lg text-error cursor-default"
+                            title={doc.error_message ? `Ingestion failed: ${doc.error_message}. Please upload the file again.` : 'Ingestion failed. Please upload the file again.'}
                           >
-                            {retryingId === doc.id ? (
-                              <RefreshCw className="w-4 h-4 animate-spin" />
-                            ) : (
-                              <AlertTriangle className="w-4 h-4" />
-                            )}
-                          </button>
+                            <AlertTriangle className="w-4 h-4" />
+                          </span>
                         ) : (
                           <button className="p-2 hover:bg-slate-100 rounded-lg text-outline" title="View document details">
                             <Eye className="w-4 h-4" />

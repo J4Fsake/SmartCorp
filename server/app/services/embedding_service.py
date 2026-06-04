@@ -1,9 +1,10 @@
 from types import SimpleNamespace
-from typing import List, Optional, Sequence
-import requests
-from openai import OpenAI
+from typing import Iterator, Optional, Sequence
+
 from fastembed import SparseTextEmbedding
-from app.core.config import get_settings
+from openai import OpenAI
+
+from app.services.gemini_client import GeminiError, gemini_batch_embed_texts, get_gemini_api_key
 
 
 class EmbeddingService:
@@ -11,77 +12,39 @@ class EmbeddingService:
         self.client = client
         self.sparse_model = _sparse_model
 
+    def _batch_embed_dense(self, batch: Sequence[str]) -> list[list[float]]:
+        return gemini_batch_embed_texts(batch)
+
     def embed_dense(self, texts: Sequence[str], batch_size: int = 50):
-        all_embeddings = []
-        settings = get_settings()
-        gemini_api_key = settings.GEMINI_API_KEY
-        if not gemini_api_key:
-            raise RuntimeError("GEMINI_API_KEY is not configured in settings")
+        if not texts:
+            return []
+        try:
+            get_gemini_api_key()
+        except GeminiError as exc:
+            raise RuntimeError(str(exc)) from exc
 
+        all_embeddings: list[list[float]] = []
         for i in range(0, len(texts), batch_size):
-            batch = list(texts[i:i + batch_size])
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:batchEmbedContents?key={gemini_api_key}"
-            payload = {
-                "requests": [
-                    {
-                        "model": "models/text-embedding-004",
-                        "content": {
-                            "parts": [{"text": text}]
-                        }
-                    }
-                    for text in batch
-                ]
-            }
-
-            response = requests.post(url, json=payload)
-            if response.status_code != 200:
-                raise RuntimeError(
-                    f"Gemini API Embedding call failed: status_code={response.status_code}, response={response.text}"
-                )
-
-            res_data = response.json()
-            batch_embeddings = [emb["values"] for emb in res_data.get("embeddings", [])]
-            all_embeddings.extend(batch_embeddings)
+            batch = list(texts[i : i + batch_size])
+            all_embeddings.extend(self._batch_embed_dense(batch))
 
         if len(all_embeddings) != len(texts):
             raise RuntimeError(
                 f"Embedding size mismatch: expected {len(texts)} vectors, got {len(all_embeddings)}"
             )
-
         return all_embeddings
 
-    def embed_dense_batches(self, texts: Sequence[str], batch_size: int = 50):
+    def embed_dense_batches(self, texts: Sequence[str], batch_size: int = 50) -> Iterator[list[list[float]]]:
         if batch_size <= 0:
             batch_size = 50
-
-        settings = get_settings()
-        gemini_api_key = settings.GEMINI_API_KEY
-        if not gemini_api_key:
-            raise RuntimeError("GEMINI_API_KEY is not configured in settings")
+        try:
+            get_gemini_api_key()
+        except GeminiError as exc:
+            raise RuntimeError(str(exc)) from exc
 
         for i in range(0, len(texts), batch_size):
-            batch = list(texts[i:i + batch_size])
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:batchEmbedContents?key={gemini_api_key}"
-            payload = {
-                "requests": [
-                    {
-                        "model": "models/text-embedding-004",
-                        "content": {
-                            "parts": [{"text": text}]
-                        }
-                    }
-                    for text in batch
-                ]
-            }
-
-            response = requests.post(url, json=payload)
-            if response.status_code != 200:
-                raise RuntimeError(
-                    f"Gemini API Embedding call failed: status_code={response.status_code}, response={response.text}"
-                )
-
-            res_data = response.json()
-            yield [emb["values"] for emb in res_data.get("embeddings", [])]
+            batch = list(texts[i : i + batch_size])
+            yield self._batch_embed_dense(batch)
 
     def embed_sparse(self, texts: Sequence[str], batch_size: int = 128):
         if self.sparse_model is None:

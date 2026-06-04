@@ -4,13 +4,13 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from langgraph.graph import END, START, StateGraph
-from openai import OpenAI
 
 from app.core.config import get_settings
 from app.core.langgraph_flow import ChatState, NodeState, clarify_query_node, router_node
 from app.prompts.chatbot_answer import CHATBOT_ANSWER_PROMPT
 from app.core.retrieval import RetrievalResult, RetrievalService
 from app.model.user import User
+from app.services.gemini_client import gemini_generate_content
 
 
 @dataclass(slots=True)
@@ -240,37 +240,23 @@ class ChatbotFlowBuilder:
         return NodeState.RETRIEVAL.value
 
     def _generate_grounded_answer(self, *, query: str, context: str, citations: list[dict[str, Any]]) -> str:
-        settings = get_settings()
-        api_key = settings.OPENAI_API_KEY
-        if not api_key:
-            return self._build_answer_text(query=query, context=context, citations=citations)
-
+        citation_block = "\n".join(
+            f"[{citation['citation_no']}] doc={citation['document_id']} page={citation['page_number']}"
+            for citation in citations
+        )
+        prompt = (
+            f"{CHATBOT_ANSWER_PROMPT}\n\n"
+            f"User question: {query}\n\n"
+            f"Context:\n{context}\n\n"
+            f"Citations:\n{citation_block}"
+        )
         try:
-            client = OpenAI(api_key=api_key)
-            citation_block = "\n".join(
-                f"[{citation['citation_no']}] doc={citation['document_id']} page={citation['page_number']}"
-                for citation in citations
+            return gemini_generate_content(
+                prompt=prompt,
+                model=get_settings().GEMINI_CHAT_MODEL,
+                temperature=0.2,
+                system_instruction="You are a helpful assistant. Return only the final answer text.",
             )
-            prompt = (
-                f"{CHATBOT_ANSWER_PROMPT}\n\n"
-                f"User question: {query}\n\n"
-                f"Context:\n{context}\n\n"
-                f"Citations:\n{citation_block}"
-            )
-            response = client.responses.create(
-                model="gpt-4.1-mini",
-                input=[
-                    {"role": "system", "content": "Return only the final answer text."},
-                    {"role": "user", "content": prompt},
-                ],
-            )
-            text = getattr(response, "output_text", None)
-            if not text and getattr(response, "output", None):
-                try:
-                    text = response.output[0].content[0].text  # type: ignore[index]
-                except Exception:
-                    text = ""
-            return str(text or "").strip() or self._build_answer_text(query=query, context=context, citations=citations)
         except Exception:
             return self._build_answer_text(query=query, context=context, citations=citations)
 

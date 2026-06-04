@@ -88,8 +88,30 @@ class Settings(BaseSettings):
     )
     GEMINI_API_KEY: str | None = Field(
         default=None,
-        validation_alias=AliasChoices("GEMINI_API_KEY", "GEMINI_KEY", "Gemini_Key"),
+        validation_alias=AliasChoices(
+            "GEMINI_API_KEY",
+            "GEMINI_KEY",
+            "Gemini_Key",
+            "GOOGLE_API_KEY",
+        ),
     )
+    GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-2"
+    GEMINI_EMBEDDING_OUTPUT_DIMENSIONALITY: int = 768
+    # Retry/backoff for transient Gemini embedding failures (429 rate-limit, 5xx, network).
+    # Non-retryable errors (e.g. depleted billing credits) fail fast regardless of these.
+    GEMINI_EMBEDDING_MAX_RETRIES: int = 5
+    GEMINI_EMBEDDING_RETRY_BASE_SECONDS: float = 2.0
+    GEMINI_EMBEDDING_RETRY_MAX_SECONDS: float = 60.0
+    # generateContent models. gemini-2.0-* were shut down 2026-06-01; use current replacements.
+    # Lightweight default (table summaries, query routing).
+    GEMINI_GENERATE_MODEL: str = "gemini-3.1-flash-lite"
+    # Heavier model for the final chatbot answer.
+    GEMINI_CHAT_MODEL: str = "gemini-3.5-flash"
+
+    @property
+    def gemini_embedding_model_resource(self) -> str:
+        model = self.GEMINI_EMBEDDING_MODEL.strip()
+        return model if model.startswith("models/") else f"models/{model}"
 
     @property
     def cors_origins_list(self) -> list[str]:

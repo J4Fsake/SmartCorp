@@ -3,7 +3,6 @@ import os
 import uuid
 from contextlib import contextmanager
 from threading import BoundedSemaphore
-from openai import OpenAI
 from typing import List, Optional
 from unstructured.partition.pdf import partition_pdf
 from unstructured.chunking.title import chunk_by_title
@@ -12,6 +11,7 @@ from functools import lru_cache
 
 from app.core.config import get_settings
 from app.core.prompt import SearchableDescriptionPrompts
+from app.services.gemini_client import GeminiError, gemini_generate_content
 
 
 _SETTINGS = get_settings()
@@ -28,8 +28,8 @@ def _table_summary_prompt_prefix() -> str:
 
 
 class ChunkingService:
-    def __init__(self, client: OpenAI, min_element_length: int = 100, use_hard_max_length_characters: bool = True, verbose=True):
-        self.client = client
+    def __init__(self, client=None, min_element_length: int = 100, use_hard_max_length_characters: bool = True, verbose=True):
+        self.client = client  # kept for backward compatibility; not used for summarisation
         self.min_element_length = min_element_length
         self.use_hard_max_length_characters = use_hard_max_length_characters
         self.split_character = '<<SPLIT>>'
@@ -195,18 +195,19 @@ class ChunkingService:
             "Each entry must be: {\"summary\": \"...\"}."
         )
 
+        prompt_text_full = "\n".join(prompt_lines)
+
         try:
-            response = self.client.responses.create(
-                model="gpt-4.1",
-                input=[
-                    {
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": "\n".join(prompt_lines)}],
-                    }
-                ],
-                temperature=0,
+            raw_text = gemini_generate_content(
+                prompt=prompt_text_full,
+                temperature=0.0,
             )
-            parsed = json.loads(response.output_text)
+            # Strip markdown code fences if present
+            raw_text = raw_text.strip()
+            if raw_text.startswith("```"):
+                raw_text = raw_text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+
+            parsed = json.loads(raw_text)
             if not isinstance(parsed, list) or len(parsed) != len(items):
                 raise ValueError("invalid summary batch output shape")
             output: List[str] = []

@@ -367,28 +367,18 @@ def clarify_query_node(state: ChatState) -> ChatState:
 
 
 def _classify_query_with_llm(query: str) -> RouterDecision:
-    settings = get_settings()
-    api_key = settings.OPENAI_API_KEY
-    if not api_key:
-        return _classify_query_fallback(query)
-
     try:
-        client = OpenAI(api_key=api_key)
+        from app.services.gemini_client import gemini_generate_content, GeminiError
         prompt = f"{CHATBOT_ROUTER_PROMPT}\n\nQuery: {query}"
-        response = client.responses.create(
-            model="gpt-4.1-mini",
-            input=[
-                {"role": "system", "content": "Return only strict JSON."},
-                {"role": "user", "content": prompt},
-            ],
+        raw_text = gemini_generate_content(
+            prompt=prompt,
+            temperature=0.0,
+            system_instruction="Return only strict JSON.",
         )
-        text = getattr(response, "output_text", None)
-        if not text and getattr(response, "output", None):
-            try:
-                text = response.output[0].content[0].text  # type: ignore[index]
-            except Exception:
-                text = ""
-        data = json.loads(text or "{}")
+        raw_text = raw_text.strip()
+        if raw_text.startswith("```"):
+            raw_text = raw_text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+        data = json.loads(raw_text or "{}")
         if not isinstance(data, dict):
             return _classify_query_fallback(query)
         return {

@@ -39,5 +39,5 @@ class Document(Base):
     __table_args__ = (
         Index("idx_documents_user_status", "user_id", "status"),
         Index("idx_documents_effective_date", "effective_date"),
-        Index("uq_documents_file_hash_active", "file_url", unique=True, postgresql_where=text("deleted_at IS NULL")),
+        Index("uq_documents_file_hash_active", "file_hash", unique=True, postgresql_where=text("deleted_at IS NULL")),
     )

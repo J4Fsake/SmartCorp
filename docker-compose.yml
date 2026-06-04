@@ -33,6 +33,7 @@ services:
     ports:
       - "8001:8000"
     env_file:
+      - ./server/.env
       - ./.env.docker
     environment:
       QDRANT_HOST: http://qdrant:6333
@@ -60,9 +61,13 @@ services:
     image: smartcope-backend:local
     restart: unless-stopped
     env_file:
+      - ./server/.env
       - ./.env.docker
     environment:
       QDRANT_HOST: http://qdrant:6333
+    volumes:
+      - ./server/app:/app/app
+      - ./server/.env:/app/.env:ro
     command:
       [
         "celery",
@@ -75,6 +80,7 @@ services:
         "--concurrency=1",
         "--prefetch-multiplier=1",
         "--max-tasks-per-child=5",
+        "--max-memory-per-child=2000000",
       ]
     depends_on:
       redis:
@@ -86,9 +92,13 @@ services:
     image: smartcope-backend:local
     restart: unless-stopped
     env_file:
+      - ./server/.env
       - ./.env.docker
     environment:
       QDRANT_HOST: http://qdrant:6333
+    volumes:
+      - ./server/app:/app/app
+      - ./server/.env:/app/.env:ro
     command:
       [
         "celery",
@@ -112,7 +122,11 @@ services:
     image: smartcope-backend:local
     restart: unless-stopped
     env_file:
+      - ./server/.env
       - ./.env.docker
+    volumes:
+      - ./server/app:/app/app
+      - ./server/.env:/app/.env:ro
     command:
       [
         "celery",
@@ -134,7 +148,11 @@ services:
     image: smartcope-backend:local
     restart: unless-stopped
     env_file:
+      - ./server/.env
       - ./.env.docker
+    volumes:
+      - ./server/app:/app/app
+      - ./server/.env:/app/.env:ro
     command:
       [
         "celery",

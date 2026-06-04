@@ -31,11 +31,10 @@ from app.schemas.document import (
 	DocumentUploadResponse,
 	IngestionJobDetailResponse,
 	IngestionJobSummary,
-	RetryIngestionJobResponse,
 )
 from app.services.cloudflare_service import CloudflareR2Service
 from app.services.qdrant_service import QdrantService
-from app.tasks.ingestion_tasks import process_document_ingestion, retry_document_ingestion, sync_document_role_payload
+from app.tasks.ingestion_tasks import process_document_ingestion, sync_document_role_payload
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 ingestion_jobs_router = APIRouter(prefix="/ingestion-jobs", tags=["ingestion-jobs"])
@@ -142,6 +141,44 @@ def _validate_upload_payload(payload: ConfirmDocumentUploadRequest) -> None:
 		raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"code": "VALIDATION_FAILED", "message": "role_ids is required", "details": {"field": "role_ids"}})
 
 
+def _reclaim_failed_duplicate(db: Session, file_hash: str) -> None:
+	"""Free the active-hash slot when an earlier ingestion left a failed document.
+
+	The DB enforces a partial unique index on file_hash for active (deleted_at IS NULL)
+	documents. A failed document keeps that slot, so re-uploading the same file collides.
+	If the active duplicate is in a `failed` state, soft-delete it (and best-effort purge
+	its Qdrant points) so the user can simply upload the file again. Any non-failed
+	duplicate is a genuine conflict and is surfaced as 409.
+	"""
+	existing = (
+		db.query(Document)
+		.options(selectinload(Document.ingestion_jobs))
+		.filter(Document.file_hash == file_hash, Document.deleted_at.is_(None))
+		.first()
+	)
+	if existing is None:
+		return
+	if existing.status != "failed":
+		raise HTTPException(
+			status_code=status.HTTP_409_CONFLICT,
+			detail={"code": "CONFLICT", "message": "Duplicate document", "details": {"reason": "active_document_exists"}},
+		)
+
+	try:
+		_delete_document_qdrant_payload(existing.id)
+	except Exception:
+		logger.exception("Best-effort Qdrant cleanup failed while reclaiming document_id=%s", existing.id)
+
+	_mark_document_deleted(db, existing, error_message="superseded_by_reupload")
+	for job in existing.ingestion_jobs:
+		if job.status in {"queued", "running", "retrying"}:
+			job.status = "failed"
+			job.last_error = "superseded_by_reupload"
+			job.finished_at = datetime.now(timezone.utc)
+			db.add(job)
+	db.commit()
+
+
 def _persist_document_upload(
 	db: Session,
 	current_user: User,
@@ -207,6 +244,8 @@ async def create_document(
 	file_hash = _compute_sha256(file_bytes)
 	file_url = _store_uploaded_file(file, file_bytes)
 	unique_role_ids = _validate_role_ids(db, role_ids)
+
+	_reclaim_failed_duplicate(db, file_hash)
 
 	try:
 		document = _persist_document_upload(
@@ -313,14 +352,22 @@ def get_document_stats(db: Session = Depends(get_db), current_user: User = Depen
 		.all()
 	)
 	counts = {status: int(count) for status, count in rows}
+	deleted = counts.get("deleted", 0)
+	failed = counts.get("failed", 0)
+	pending = counts.get("pending", 0)
+	processing = counts.get("processing", 0)
+	ready = counts.get("ready", 0)
+	# "total" = only successfully ingested documents
+	total = ready
 	return DocumentStatsResponse(
-		total=sum(counts.values()),
-		pending=counts.get("pending", 0),
-		processing=counts.get("processing", 0),
-		ready=counts.get("ready", 0),
-		failed=counts.get("failed", 0),
-		deleted=counts.get("deleted", 0),
+		total=total,
+		pending=pending,
+		processing=processing,
+		ready=ready,
+		failed=failed,
+		deleted=deleted,
 	)
+
 
 
 @router.get("/queue", response_model=DocumentQueueResponse)
@@ -433,31 +480,4 @@ def get_ingestion_job(job_id: uuid.UUID, db: Session = Depends(get_db), current_
 		attempt_number=getattr(job, "attempt_number", None),
 		created_at=job.created_at,
 		updated_at=job.updated_at,
-	)
-
-
-@ingestion_jobs_router.post("/{job_id}/retry", response_model=RetryIngestionJobResponse)
-def retry_ingestion_job(job_id: uuid.UUID, db: Session = Depends(get_db), current_user: User = Depends(require_role_manager)):
-	job = db.query(IngestionJob).filter(IngestionJob.id == job_id).first()
-	if not job:
-		raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ingestion job not found")
-
-	allowed_roles = set(_get_document_role_names(db, job.document_id))
-	user_roles = {normalize_role_name(current_user.role_ref.name) if current_user.role_ref else normalize_role_name(current_user.role or "")}
-	if allowed_roles and not (allowed_roles & user_roles):
-		raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
-
-	try:
-		result = retry_document_ingestion(str(job_id))
-	except ValueError as exc:
-		raise HTTPException(
-			status_code=status.HTTP_400_BAD_REQUEST,
-			detail={"code": "VALIDATION_FAILED", "message": str(exc), "details": None},
-		)
-
-	return RetryIngestionJobResponse(
-		source_job_id=uuid.UUID(result["source_job_id"]),
-		job_id=uuid.UUID(result["job_id"]),
-		document_id=uuid.UUID(result["document_id"]),
-		status=result["job_status"],
 	)

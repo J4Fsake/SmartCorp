@@ -690,13 +690,6 @@ export interface IngestionJobDetailResponse {
   updated_at?: string | null;
 }
 
-export interface RetryIngestionJobResponse {
-  source_job_id: string;
-  job_id: string;
-  document_id: string;
-  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'retrying';
-}
-
 export async function getIngestionJob(jobId: string): Promise<IngestionJobDetailResponse> {
   const response = await fetch(`${API_BASE_URL}/ingestion-jobs/${jobId}`, {
     method: 'GET',
@@ -709,20 +702,6 @@ export async function getIngestionJob(jobId: string): Promise<IngestionJobDetail
   }
 
   return response.json() as Promise<IngestionJobDetailResponse>;
-}
-
-export async function retryDocumentIngestion(jobId: string): Promise<RetryIngestionJobResponse> {
-  const response = await fetch(`${API_BASE_URL}/ingestion-jobs/${jobId}/retry`, {
-    method: 'POST',
-    credentials: 'include',
-  });
-
-  if (!response.ok) {
-    const payload = await response.json().catch(() => null);
-    throw new AuthApiError(getErrorMessage(payload, 'Failed to retry document ingestion.'), response.status);
-  }
-
-  return response.json() as Promise<RetryIngestionJobResponse>;
 }
 
 export async function deleteDocument(documentId: string): Promise<DeleteDocumentResponse> {

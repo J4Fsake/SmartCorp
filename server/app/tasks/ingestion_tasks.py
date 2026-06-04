@@ -77,10 +77,9 @@ def _set_job_status(
 
 
 def _build_ingestion_service() -> IngestionService:
-    openai_client = OpenAI(api_key=settings.OPENAI_API_KEY)
     sparse_model = SparseTextEmbedding(model_name="Qdrant/bm25")
-    chunking_service = ChunkingService(client=openai_client, verbose=False)
-    embedding_service = EmbeddingService(client=openai_client, _sparse_model=sparse_model)
+    chunking_service = ChunkingService(client=None, verbose=False)
+    embedding_service = EmbeddingService(client=None, _sparse_model=sparse_model)
     qdrant_service = QdrantService(host=settings.QDRANT_HOST, collection=settings.QDRANT_COLLECTION)
     return IngestionService(
         chunking_service=chunking_service,
@@ -111,18 +110,6 @@ def _cleanup_partial_writes(document_id: str) -> None:
     qdrant.update_document_role_allowed(document_id=document_id, role_allowed=[])
 
 
-def _next_attempt_number(db, document_id) -> int:
-    latest = (
-        db.query(IngestionJob)
-        .filter(IngestionJob.document_id == document_id)
-        .order_by(IngestionJob.created_at.desc(), IngestionJob.id.desc())
-        .first()
-    )
-    if latest is None:
-        return 1
-    return int(getattr(latest, "attempt_number", 1) or 1) + 1
-
-
 def _resolve_document_file_path(document) -> tuple[Path, Path | None]:
     file_url = str(getattr(document, "file_url", "") or "").strip()
     if not file_url:
@@ -140,7 +127,12 @@ def _resolve_document_file_path(document) -> tuple[Path, Path | None]:
     return resolved, None
 
 
-@shared_task(name="app.tasks.ingestion_tasks.process_document_ingestion", queue="ingestion_heavy")
+@shared_task(
+    name="app.tasks.ingestion_tasks.process_document_ingestion",
+    queue="ingestion_heavy",
+    acks_late=True,
+    reject_on_worker_lost=True,
+)
 def process_document_ingestion(document_id: str) -> dict:
     db = SessionLocal()
     logger.info(f"process_document_ingestion running ")
@@ -251,56 +243,6 @@ def process_document_ingestion(document_id: str) -> dict:
         except Exception:
             db.rollback()
         raise
-    finally:
-        db.close()
-
-
-@shared_task(name="app.tasks.ingestion_tasks.retry_document_ingestion", queue="ingestion_heavy")
-def retry_document_ingestion(job_id: str) -> dict:
-    db = SessionLocal()
-    try:
-        source_job = db.query(IngestionJob).filter(IngestionJob.id == job_id).one_or_none()
-        if source_job is None:
-            raise ValueError("ingestion_job_not_found")
-
-        latest_job = (
-            db.query(IngestionJob)
-            .filter(IngestionJob.document_id == source_job.document_id)
-            .order_by(IngestionJob.created_at.desc(), IngestionJob.id.desc())
-            .first()
-        )
-        if latest_job is None or str(latest_job.id) != str(source_job.id):
-            raise ValueError("retry_requires_latest_job")
-        if latest_job.status != JOB_STATUS_FAILED:
-            raise ValueError("retry_allowed_for_failed_jobs_only")
-
-        document = db.query(Document).filter(Document.id == source_job.document_id).one_or_none()
-        if document is None:
-            raise ValueError("document_not_found")
-
-        _set_job_status(source_job, JOB_STATUS_RETRYING, current_stage="validate", last_error=None)
-        _set_document_status(document, DOCUMENT_STATUS_PENDING, error_message=None)
-        db.add_all([source_job, document])
-        db.commit()
-
-        new_job = IngestionJob(
-            document_id=document.id,
-            status=JOB_STATUS_QUEUED,
-            current_stage="validate",
-            last_error=None,
-            attempt_number=_next_attempt_number(db, document.id),
-        )
-        db.add(new_job)
-        db.commit()
-        db.refresh(new_job)
-
-        process_document_ingestion.delay(str(document.id))
-        return {
-            "document_id": str(document.id),
-            "source_job_id": str(source_job.id),
-            "job_id": str(new_job.id),
-            "job_status": new_job.status,
-        }
     finally:
         db.close()
 

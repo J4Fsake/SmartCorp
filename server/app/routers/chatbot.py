@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from openai import OpenAI
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -50,13 +49,14 @@ class ChatbotAskResponse(BaseModel):
 
 
 def _build_embedding_service() -> EmbeddingService:
-    if not settings.OPENAI_API_KEY:
+    from app.services.gemini_client import is_gemini_api_key_configured
+
+    if not is_gemini_api_key_configured():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="OPENAI_API_KEY is required for chatbot embedding service",
+            detail="GEMINI_API_KEY is required for the chatbot embedding service",
         )
-    client = OpenAI(api_key=settings.OPENAI_API_KEY)
-    return EmbeddingService(client=client, _sparse_model=None)
+    return EmbeddingService(client=None, _sparse_model=None)
 
 
 def _build_retrieval_service(db: Session, qdrant_service: QdrantService) -> RetrievalService:
