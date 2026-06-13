@@ -90,45 +90,58 @@ class VersionResolver:
                 cluster_summaries=[],
             )
 
-        clusters: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        # Group by logical document_id first. Within each logical document we keep
+        # only the latest effective-date version (never mixing old/new versions of
+        # the same doc), but across distinct documents we retain all survivors so
+        # multi-document retrieval is ranked by relevance rather than collapsed to one.
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
+        doc_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for doc in documents:
-            clusters[VersionResolver._version_key(doc)].append(doc)
+            doc_groups[str(doc.get("document_id", ""))].append(doc)
 
-        cluster_rankings: list[tuple[datetime, float, int, str, list[dict[str, Any]]]] = []
         summaries: list[dict[str, Any]] = []
-        for key, cluster_docs in clusters.items():
-            dates = [VersionResolver._parse_effective_date(doc.get("effective_date")) for doc in cluster_docs]
-            latest_date = max((dt for dt in dates if dt is not None), default=datetime.min.replace(tzinfo=timezone.utc))
-            top_score = max(float(doc.get("score", 0.0) or 0.0) for doc in cluster_docs)
-            best_order = min(int(doc.get("order", 0) or 0) for doc in cluster_docs)
-            cluster_rankings.append((latest_date, top_score, best_order, key, cluster_docs))
-            summaries.append(
-                {
-                    "version_key": key,
-                    "document_id": cluster_docs[0].get("document_id", ""),
-                    "effective_date": latest_date.isoformat() if latest_date != datetime.min.replace(tzinfo=timezone.utc) else None,
-                    "chunk_count": len(cluster_docs),
-                    "top_score": top_score,
-                }
-            )
+        survivors: list[dict[str, Any]] = []
+        for group_docs in doc_groups.values():
+            version_clusters: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for doc in group_docs:
+                version_clusters[VersionResolver._version_key(doc)].append(doc)
 
-        cluster_rankings.sort(key=lambda item: (item[0], item[1], -item[2], item[3]), reverse=True)
-        _, _, _, selected_key, selected_cluster = cluster_rankings[0]
+            latest_key: str | None = None
+            latest_date = epoch
+            for key, cluster_docs in version_clusters.items():
+                dates = [VersionResolver._parse_effective_date(doc.get("effective_date")) for doc in cluster_docs]
+                cluster_date = max((dt for dt in dates if dt is not None), default=epoch)
+                top_score = max(float(doc.get("score", 0.0) or 0.0) for doc in cluster_docs)
+                summaries.append(
+                    {
+                        "version_key": key,
+                        "document_id": cluster_docs[0].get("document_id", ""),
+                        "effective_date": cluster_date.isoformat() if cluster_date != epoch else None,
+                        "chunk_count": len(cluster_docs),
+                        "top_score": top_score,
+                    }
+                )
+                if latest_key is None or cluster_date > latest_date:
+                    latest_key = key
+                    latest_date = cluster_date
 
-        selected_cluster = sorted(
-            selected_cluster,
+            if latest_key is not None:
+                survivors.extend(version_clusters[latest_key])
+
+        # Rank surviving chunks across all documents by relevance, then a stable tie-break.
+        survivors.sort(
             key=lambda doc: (
+                -float(doc.get("score", 0.0) or 0.0),
                 str(doc.get("parent_id", "")),
                 int(doc.get("order", 0) or 0),
                 int(doc.get("page", 0) or 0),
-                -float(doc.get("score", 0.0) or 0.0),
             ),
         )
 
         seen_texts: set[str] = set()
         clean_parts: list[str] = []
         unique_selected: list[dict[str, Any]] = []
-        for chunk in selected_cluster:
+        for chunk in survivors:
             text = str(chunk.get("content", "")).strip()
             if not text or text in seen_texts:
                 continue
@@ -137,10 +150,18 @@ class VersionResolver:
             unique_selected.append(chunk)
         clean_context = "\n\n".join(clean_parts)
 
+        selected_key = VersionResolver._version_key(unique_selected[0]) if unique_selected else ""
+        selected_doc_count = len({str(chunk.get("document_id", "")) for chunk in unique_selected})
+        resolution_reason = (
+            "latest_versions_across_documents"
+            if selected_doc_count > 1
+            else "latest_effective_cluster_selected"
+        )
+
         return VersionResolutionResult(
             selected_version_key=selected_key,
             selected_documents=unique_selected,
-            resolution_reason="latest_effective_cluster_selected",
+            resolution_reason=resolution_reason,
             selected_clusters=[{"version_key": selected_key, "documents": unique_selected}],
             clean_context=clean_context,
             cluster_summaries=summaries,

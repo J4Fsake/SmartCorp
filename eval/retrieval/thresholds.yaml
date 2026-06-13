@@ -1,0 +1,47 @@
+# Draft thresholds — tune after corpus-synced baseline on internal golden set.
+# Source of truth for release/CI gates (referenced by document-retrieval spec).
+
+version: 1
+
+# Ranking quality (positive cases only)
+recall_at_5_min: 0.80
+recall_at_10_min: 0.90
+mrr_min: 0.70
+ndcg_at_10_min: 0.75
+
+# Security gate — MUST NOT be relaxed
+unauthorized_leak_rate_max: 0.0
+
+# Reranker comparison (informational; optional CI fail)
+# mrr_improvement_bge_vs_rrf_min: 0.05
+
+# Eval run config defaults
+default_top_k: 10
+overfetch_multiplier: 3
+
+# Confidence thresholds for rag-chat (aligned with server/app/core/config.py defaults)
+confidence_threshold_normal: 0.55
+confidence_threshold_fallback: 0.70
+
+# Baseline snapshot (2026-06-10) — rerun with run_baselines.py after corpus sync
+baseline:
+  corpus_sync_required: true
+  recorded_modes: [none, bge, cohere]
+  summary_path: eval/retrieval/results/baseline_summary.json
+  observed:
+    none:
+      unauthorized_leak_rate: 0.0
+      is_fallback_rate: 0.0
+      recall_at_10: 0.0
+    bge:
+      unauthorized_leak_rate: 0.0
+      is_fallback_rate: 0.0
+      recall_at_10: 0.0
+    cohere:
+      unauthorized_leak_rate: 0.0
+      is_fallback_rate: 0.0
+      recall_at_10: 0.0
+      error_case_count: 30
+  notes: >
+    Ranking gates remain aspirational until golden_retrieval.jsonl document IDs are
+    synced to the live indexed corpus. Security gate (zero leak) passed for none/bge.
