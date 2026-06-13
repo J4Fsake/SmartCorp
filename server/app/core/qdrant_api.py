@@ -141,6 +141,13 @@ class QdrantAPI:
                     "match": {"any": body.role_allowed}
                 }
             )
+        if body.document_ids:
+            must_filters.append(
+                {
+                    "key": "citation.document_id",
+                    "match": {"any": body.document_ids}
+                }
+            )
 
         query["filter"] = {"must": must_filters}
 

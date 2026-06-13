@@ -49,12 +49,23 @@ Implement tasks from an OpenSpec change.
    - If `state: "all_done"`: congratulate, suggest archive
    - Otherwise: proceed to implementation
 
-4. **Read context files**
+4. **Read context (tiered — minimize tokens)**
 
-   Read every file path listed under `contextFiles` from the apply instructions output.
-   The files depend on the schema being used:
-   - **spec-driven**: proposal, specs, design, tasks
-   - Other schemas: follow the contextFiles from CLI output
+   **Always read:**
+   - Pending items from `tasks.md` (or only unchecked lines via grep)
+   - `bd ready` output and `bd show <id>` for the task you are implementing
+
+   **Read when needed (not every session):**
+   - Relevant `specs/<capability>/spec.md` section for the current task only
+   - `adr/` Interview soundbite + Decision for architecture questions (prefer over full `design.md`)
+   - `design.md` only if task is ambiguous after Beads description + ADR
+
+   **Do NOT re-read every apply session:**
+   - Full `proposal.md` unless scope is unclear
+   - Entire `design.md` if ADRs cover the decision (see `adr/README.md`)
+   - All spec files when only one capability is touched
+
+   Use `contextFiles` from CLI as a hint, but apply tiered reading above to save tokens.
 
 5. **Show current progress**
 
@@ -66,12 +77,16 @@ Implement tasks from an OpenSpec change.
 
 6. **Implement tasks (loop until done or blocked)**
 
+   **Work from Beads, not tasks.md alone:**
+   - Pick the next task from `bd ready` (claim with `bd update <id> --claim` if needed)
+   - Implement the code changes
+   - `bd close <id>` then sync matching checkbox in `tasks.md`: `- [ ]` → `- [x]`
+   - Continue to next `bd ready` task
+
    For each pending task:
-   - Show which task is being worked on
-   - Make the code changes required
-   - Keep changes minimal and focused
-   - Mark task complete in the tasks file: `- [ ]` → `- [x]`
-   - Continue to next task
+   - Show which Beads task ID and title you are working on
+   - Make minimal, focused code changes
+   - Sync tasks.md after `bd close`
 
    **Pause if:**
    - Task is unclear → ask for clarification
@@ -140,7 +155,8 @@ What would you like to do?
 
 **Guardrails**
 - Keep going through tasks until done or blocked
-- Always read context files before starting (from the apply instructions output)
+- Beads owns execution order; sync tasks.md after each `bd close`
+- Use tiered context reading (step 4) — do not load full design + all specs every session
 - If task is ambiguous, pause and ask before implementing
 - If implementation reveals issues, pause and suggest artifact updates
 - Keep code changes minimal and scoped to each task

@@ -10,11 +10,7 @@ Always open `@/openspec/AGENTS.md` when the request:
 - Introduces new capabilities, breaking changes, architecture shifts, or big performance/security work
 - Sounds ambiguous and you need the authoritative spec before coding
 
-Use `@/openspec/AGENTS.md` to learn:
-
-- How to create and apply change proposals
-- Spec format and conventions
-- Project structure and guidelines
+Use `@/openspec/AGENTS.md` for artifact paths, schema, and execution rules.
 
 Keep this managed block so 'openspec update' can refresh the instructions.
 
@@ -27,64 +23,57 @@ We operate in a cycle: **OpenSpec (What) → Beads (How) → Code (Implementatio
 ## 1. Intent Formation
 
 The user initiates with:
-`/openspec-propose  "Add 2FA authentication"`
+`/opsx:propose "Add 2FA authentication"`
 
-OpenSpec creates a change folder (`openspec/changes/<change-id>/`) containing:
+OpenSpec creates a change folder (`openspec/changes/<change-id>/`) with artifacts per schema **`spec-driven-with-adr`**:
 
-- `proposal.md`: Business value and scope.
-- `tasks.md`: High-level task list.
-- `design.md`: Technical design (optional).
-- `specs/.../spec.md`: Requirements and acceptance criteria.
+- `proposal.md` — business value and scope
+- `specs/<capability>/spec.md` — requirements per capability
+- `design.md` — technical design for this change
+- `adr/NNNN-*.md` — durable architecture decisions (repo root, not inside the change folder)
+- `tasks.md` — implementation checklist
 
-**Agent Goal**: Edit these files until they represent a signable contract.
+**Agent Goal**: Edit artifacts until they represent a signable contract.
 
-**DO NOT proceed to step 2 until you are explicitly told the keyword "Go!" in English.**
+**DO NOT proceed to step 2 until the user says "Go!" in English.**
 
 ## 2. Task Transformation
 
-Once the change is approved, execute the agent command:
+After approval, run:
 `/openspec-to-beads <change-id>`
 
-The agent must:
-
-1.  Read the change files.
-2.  Create a Beads Epic for the feature. Include a short description summarizing the intent and referencing the change folder (e.g., "See openspec/changes/<change-id>/").
-3.  Create Beads Tasks for each item in `tasks.md`. Include a brief description for each task to provide context (why this issue exists and what needs to be done).
-4.  Set dependencies (e.g., Infra blocks Backend blocks Frontend).
-
-Result: A **live task graph in `.beads/`**, not just text.
+1. Read change files (proposal, specs, design, tasks).
+2. Create a Beads epic referencing `openspec/changes/<change-id>/`.
+3. Create Beads tasks (coarse-grained by phase is OK).
+4. Set dependencies (`bd dep add`).
 
 ## 3. Execution
 
-Work loop:
+**Beads is the source of truth for what to work on.**
 
-- `bd ready`: Check actionable tasks
-- `bd show <task-id>`: Get task context
-- Implement code
-- `bd close <task-id>`: Complete task
-- `bd sync`: Sync state
+```
+bd ready → bd show <id> → implement → bd close <id> → sync tasks.md checkbox
+```
 
-**Rule**: Only work on tasks listed in `bd ready`.
+- Only work on tasks from `bd ready`.
+- After `bd close`, update matching items in `openspec/changes/<id>/tasks.md` to `[x]`.
+- For architecture context, read `adr/` (soundbite first); avoid re-reading full `design.md` every session.
+- Read spec sections only when the current task needs them.
 
 ## 4. Fixation
 
-When all tasks are complete, execute the agent commands:
+When Beads epic and tasks are complete:
 
-- `/openspec-apply-change <change-id>`: Verify code meets specs.
-- Then, when ready,
-- `/openspec-archive-change  <change-id>`: Archive the change.
+- `/opsx:verify <change-id>` — verify implementation vs specs
+- `/opsx:archive <change-id>` — archive; sync specs to `openspec/specs/`
 
 ---
 
 ## Agent Mental Checklist
 
-1.  **Start**: Is there an active OpenSpec change?
-    - No? → Create one (`/openspec-propose `).
-    - Yes? → Read `proposal.md` and `tasks.md`.
-2.  **Plan**: Are tasks tracked in Beads?
-    - No? → Generate graph (`/openspec-to-beads`).
-    - Yes? → Work from `bd ready`.
-3.  **Align**: Keep OpenSpec (Intent) ↔ Beads (Plan) ↔ Code (Reality) in sync.
+1. **Start**: Active OpenSpec change? → read `proposal.md`; use `bd ready` for current work.
+2. **Plan**: Tasks in Beads? → if no, `/openspec-to-beads`.
+3. **Align**: Beads status ↔ `tasks.md` checkboxes ↔ code.
 
 ---
 
@@ -92,37 +81,24 @@ When all tasks are complete, execute the agent commands:
 
 **When ending a work session**, you MUST complete ALL steps below. Work is NOT complete until `git push` succeeds.
 
-**MANDATORY WORKFLOW:**
+1. **File issues** for remaining work (`bd create`)
+2. **Run quality gates** (tests, linters) if code changed
+3. **Update issue status** — `bd close`; sync `tasks.md`
+4. **Push to remote** (mandatory):
+   ```bash
+   git pull --rebase
+   bd sync
+   git push
+   git status   # must show up to date with origin
+   ```
+5. **Hand off** — context for next session
 
-1. **File issues for remaining work** - Create issues for anything that needs follow-up
-2. **Run quality gates** (if code changed) - Tests, linters, builds
-3. **Update issue status** - Close finished work, update in-progress items
-4. **PUSH TO REMOTE** - This is MANDATORY:
-   - `git pull --rebase`
-   - `bd sync`
-   - `git push`
-   - `git status` - MUST show "up to date with origin"
-5. **Clean up** - Clear stashes, prune remote branches
-6. **Verify** - All changes committed AND pushed
-7. **Hand off** - Provide context for next session
-
-**CRITICAL RULES:**
-
-- Work is NOT complete until `git push` succeeds
-- NEVER stop before pushing - that leaves work stranded locally
-- NEVER say "ready to push when you are" - YOU must push
-- If push fails, resolve and retry until it succeeds
+**CRITICAL:** Work is NOT complete until `git push` succeeds.
 
 ## Issue Tracking
 
-This project uses **bd (beads)** for issue tracking.
-Run `bd prime` for workflow context.
+Run `bd prime` for full Beads workflow.
 
-**Quick reference:**
-
-- `bd ready` - Find unblocked work
-- `bd create "Title" --type task --priority 2 --description "..."` - Create ad-hoc issue
-- `bd close <task-id>` - Complete work
-- `bd sync` - Sync with git (run at session end)
-
-For full workflow details: `bd prime`
+- `bd ready` — unblocked work
+- `bd show <id>` — task context
+- `bd close <id>` — complete + sync tasks.md
