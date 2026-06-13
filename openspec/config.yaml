@@ -1,61 +1,26 @@
-schema: spec-driven
+schema: spec-driven-with-adr
 
 context: |
-  Project: SmartCorp Oracle
-  Domain: internal enterprise knowledge assistant for document ingestion, retrieval, and citation-based Q&A.
-
-  Core product goals:
-  - ingest PDF, DOCX, and Markdown documents
-  - preserve source traceability and citations
-  - enforce role-based access control at upload, retrieval, and citation time
-  - keep the UI simple and guided for non-technical users
-  - support conversation history via thread-based chat
-
-  Frontend stack:
-  - Next.js for the web application UI
-  - React components for chat, document library, and citation views
-  - client-side interaction for search, chat, and document browsing
-
-  Backend stack:
-  - FastAPI for API services
-  - Python for backend orchestration and business logic
-  - database-backed models for users, roles, documents, messages, and citations
-
-  Retrieval and AI stack:
-  - Qdrant as the vector database
-  - hybrid search combining vector retrieval and keyword/BM25-style retrieval
-  - LLM orchestration for answering questions
-  - reranking layer such as Cohere Rerank or BGE-Reranker
-
-  Storage and processing:
-  - original file storage in Cloudflare-backed object storage
-  - background/asynchronous ingestion using Celery and Redis
-  - chunking and embedding pipeline before indexing using an OpenAI embedding model
-
-  Chunking strategy:
-  - prefer structure-aware chunking such as chunk_by_title or an equivalent section-aware splitter
-  - start with moderately sized chunks around 1,500-2,500 characters
-  - preserve metadata such as page number, section title, document id, access role, and source offsets when available
-  - treat tables and images as first-class content when possible
-  - fall back to recursive or semantic chunking for unstructured documents
-
-  Data model priorities:
-  - users and roles
-  - documents and permissions
-  - ingestion jobs and stages
-  - messages, citations, and conversation history
-
-  Technical stance:
-  - keep v1 intentionally simple and avoid over-engineering
-  - add schema elements only when there is a concrete use case
-  - favor traceability and permission safety over speculative optimizations
+  Project: SmartCope (SmartCorp Oracle) — internal enterprise knowledge assistant.
+  Stack summary: Next.js UI, FastAPI backend, Qdrant hybrid retrieval, Celery ingestion,
+  role-based access control, thread-based RAG chat with citations.
+  Full stack and constraints: adr/0001-smartcope-core-architecture.md
+  Workflow: AGENTS.md (OpenSpec → Beads → Code)
 
 rules:
   proposal:
     - Keep proposals focused on the change itself; do not restate the full project context.
-    - Use the project context above when technical stack or domain background is needed.
+    - Use adr/ and project context above when technical background is needed.
   design:
-    - Capture only change-specific technical decisions; reference the shared context instead of duplicating it.
+    - Capture only change-specific technical decisions; reference adr/ instead of duplicating stack.
+    - Read existing ADRs in adr/ before designing; stay coherent with in-force ADRs.
+  adr:
+    - One ADR per durable architectural decision; split large design.md decisions into separate ADR files.
+    - Always include Alternatives Considered with at least two real options and why each was rejected or chosen.
+    - Write Interview soundbite in plain language for quick review before interviews.
+    - Implementation pointers are for navigation only — never treat them as immutable architecture.
+    - ADRs are immutable once accepted; supersede with a new ADR file, never edit old ones.
+    - Prefer Vietnamese for Context, Alternatives, Decision, and Consequences; keep code paths and config keys in English.
   tasks:
     - Break tasks into implementation-sized chunks.
     - Avoid tasks that only restate the shared project background.

@@ -72,8 +72,11 @@ class RetrievedDocumentItem(TypedDict, total=False):
     chunk_id: str
     content: str
     page: int
+    page_number: int
     score: float
+    normalized_score: float
     rerank_score: float
+    is_fallback: bool
     parent_id: str
     order: int
     effective_date: str
@@ -117,13 +120,20 @@ class ChatState(TypedDict, total=False):
     citations: list[CitationItem]
     answer: str
     status: str
+    partial_success: bool
+    abstain: bool
+    abstain_reason: str
+    clarification_prompt: str
+    stream: bool
+    stream_prompt: str
+    stream_ready: bool
     node_state: str
     timestamp: str
     retrieval_contract: dict[str, Any]
     tool_name: str
     tool_input: dict[str, Any]
     tool_output: dict[str, Any]
-    error: str
+    error: dict[str, Any]
     fallback_reason: str
     answer_metadata: dict[str, Any]
 
@@ -359,9 +369,25 @@ def clarify_query_node(state: ChatState) -> ChatState:
     """
     Prepare a clarification question instead of retrieving too early.
     """
+    query = (state.get("active_query") or state.get("current_query") or "").strip()
+    clarification_question = "Can you clarify which document, topic, or timeframe you mean?"
+    try:
+        from app.services.gemini_client import gemini_generate_content
+
+        generated = gemini_generate_content(
+            prompt=f"{CHATBOT_CLARIFY_PROMPT}\n\nUser query: {query}",
+            model=get_settings().GEMINI_GENERATE_MODEL,
+            temperature=0.0,
+            system_instruction="Return only one short clarification question.",
+        ).strip()
+        if generated:
+            clarification_question = generated
+    except Exception:
+        pass
+
     state["status"] = "clarification_generated"
     state["node_state"] = NodeState.END.value
-    state["answer"] = CHATBOT_CLARIFY_PROMPT
+    state["answer"] = clarification_question
     return state
 
 
@@ -450,8 +476,21 @@ def rewrite_query_node(state: ChatState) -> ChatState:
         return state
 
     original_query = state.get("original_query") or state.get("current_query", "")
-    active_query = state.get("active_query") or state.get("current_query", "")
-    rewritten_query = f"{active_query} relevant policy current version"
+    active_query = str(state.get("active_query") or state.get("current_query", "")).strip()
+    rewritten_query = active_query
+    try:
+        from app.services.gemini_client import gemini_generate_content
+
+        generated = gemini_generate_content(
+            prompt=f"{CHATBOT_REWRITE_PROMPT}\n\nQuery: {active_query}",
+            model=get_settings().GEMINI_GENERATE_MODEL,
+            temperature=0.0,
+            system_instruction="Return only the rewritten query text.",
+        ).strip()
+        if generated:
+            rewritten_query = generated
+    except Exception:
+        rewritten_query = f"{active_query} relevant policy current version".strip()
     state["rewritten_query"] = rewritten_query
     state["active_query"] = rewritten_query
     state["current_query"] = rewritten_query

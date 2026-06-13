@@ -1,13 +1,12 @@
 ---
 alwaysApply: true
 ---
-HUMAN-IN-THE-LOOP INTERACTIVE FEEDBACK RULES
-To prevent wrong implementations and keep the developer aligned, you MUST use the Interactive Feedback MCP tool to pause and prompt the user.
+HUMAN-IN-THE-LOOP INTERACTIVE FEEDBACK
 
-WHEN TO CALL THE MCP:
-Blockers & Uncertainty: During execution of /opsx:apply , if you find any instruction in tasks.md or design.md is ambiguous, conflicts with existing code, or deviates from docs/database_schema.md, you MUST STOP coding immediately. Do not guess. Call the MCP tool interactive_feedback to ask the user for clarification.
+During `/opsx:apply`, pause and ask the user when:
 
-Step Completion: Whenever you complete a major block of tasks (e.g., finishing a migration or completing an API endpoint), call the MCP to present a summary of what you did and ask if the user wants to review or run tests.
+1. **Blockers**: tasks.md, design.md, or specs conflict with code or `docs/database_schema.md` — do not guess.
+2. **Major step done**: migration, API endpoint, or Beads epic phase complete — summarize and ask if user wants tests/review.
+3. **Before Done**: entire change or user request marked complete.
 
-Request Finalization: Before marking the entire user request or a change proposal as "Done", you MUST call the MCP tool.
-
+Use the **AskQuestion tool** (or plain message if AskQuestion unavailable). If Interactive Feedback MCP is configured, you may use `interactive_feedback` instead.

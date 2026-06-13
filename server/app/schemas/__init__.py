@@ -33,6 +33,15 @@ from app.schemas.role import (
 	RoleUsersResponse,
 	RoleUpdateRequest,
 )
+from app.schemas.retrieval import (
+	ChatCitationResponse,
+	ChatError,
+	ChatRequest,
+	ChatResponse,
+	RetrieveRequest,
+	RetrieveResponse,
+	RetrievalChunkResponse,
+)
 
 __all__ = [
 	"SignupRequest",
@@ -64,4 +73,11 @@ __all__ = [
 	"RoleUsersResponse",
 	"RoleDocumentsResponse",
 	"RoleDeleteResponse",
+	"RetrieveRequest",
+	"RetrieveResponse",
+	"RetrievalChunkResponse",
+	"ChatRequest",
+	"ChatResponse",
+	"ChatCitationResponse",
+	"ChatError",
 ]

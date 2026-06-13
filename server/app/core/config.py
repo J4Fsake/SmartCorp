@@ -107,6 +107,21 @@ class Settings(BaseSettings):
     GEMINI_GENERATE_MODEL: str = "gemini-3.1-flash-lite"
     # Heavier model for the final chatbot answer.
     GEMINI_CHAT_MODEL: str = "gemini-3.5-flash"
+    RETRIEVAL_RERANKER: str = "bge"
+    OVERFETCH_MULTIPLIER: int = 3
+    RERANK_K: int = 30
+    MAX_CONTEXT_TOKENS: int = 30000
+    CONFIDENCE_THRESHOLD: float = 0.55
+    CONFIDENCE_THRESHOLD_FALLBACK: float = 0.7
+    RERANKER_TIMEOUT_SECONDS: float = 2.5
+    RERANKER_CONNECT_TIMEOUT_SECONDS: float = 1.0
+    RERANKER_MAX_CONCURRENCY: int = 2
+    BGE_RERANKER_URL: str = "http://localhost:8002/rerank"
+    COHERE_API_KEY: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("COHERE_API_KEY", "COHERE_KEY"),
+    )
+    COHERE_RERANK_MODEL: str = "rerank-v3.5"
 
     @property
     def gemini_embedding_model_resource(self) -> str:

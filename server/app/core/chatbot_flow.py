@@ -7,10 +7,13 @@ from langgraph.graph import END, START, StateGraph
 
 from app.core.config import get_settings
 from app.core.langgraph_flow import ChatState, NodeState, clarify_query_node, router_node
-from app.prompts.chatbot_answer import CHATBOT_ANSWER_PROMPT
+from app.prompts import CHATBOT_ANSWER_PROMPT, CHATBOT_REWRITE_PROMPT
 from app.core.retrieval import RetrievalResult, RetrievalService
 from app.model.user import User
-from app.services.gemini_client import gemini_generate_content
+from app.services.gemini_client import gemini_count_tokens, gemini_generate_content
+
+
+ANSWER_SYSTEM_INSTRUCTION = "You are a helpful assistant. Return only the final answer text."
 
 
 @dataclass(slots=True)
@@ -125,15 +128,22 @@ class ChatbotFlowBuilder:
         return state
 
     def _rerank(self, state: ChatState) -> ChatState:
-        docs = state.get("retrieved_docs", [])
-        docs.sort(key=lambda doc: float(doc.get("score", 0.0) or 0.0), reverse=True)
-        state["retrieved_docs"] = docs
+        docs = state.get("selected_chunks", []) or state.get("retrieved_docs", [])
+        docs.sort(
+            key=lambda doc: float(
+                doc.get("normalized_score", doc.get("score", 0.0)) or 0.0
+            ),
+            reverse=True,
+        )
+        if state.get("selected_chunks"):
+            state["selected_chunks"] = docs
+        else:
+            state["retrieved_docs"] = docs
         state["status"] = "reranked"
         return state
 
     def _grade(self, state: ChatState) -> ChatState:
-        docs = state.get("retrieved_docs", [])
-        context = state.get("clean_context", "")
+        docs = state.get("selected_chunks", []) or state.get("retrieved_docs", [])
         if not docs:
             state["grade"] = "no"
             state["status"] = "graded_no_docs"
@@ -142,23 +152,31 @@ class ChatbotFlowBuilder:
             }
             return state
 
-        top_score = max(float(doc.get("score", 0.0) or 0.0) for doc in docs)
-        context_len = len(context.strip())
+        context = self._build_context_from_chunks(docs)
         if not context.strip():
             state["grade"] = "no"
             state["status"] = "graded_no_context"
             state["answer_metadata"] = {
                 "reason": "no_clean_context",
-                "top_score": top_score,
             }
             return state
 
-        state["grade"] = "yes" if top_score >= 0.35 and context_len >= 20 else "no"
+        top_doc = docs[0]
+        top_score = float(top_doc.get("normalized_score", top_doc.get("score", 0.0)) or 0.0)
+        is_fallback = bool(top_doc.get("is_fallback", False))
+        threshold = (
+            float(get_settings().CONFIDENCE_THRESHOLD_FALLBACK)
+            if is_fallback
+            else float(get_settings().CONFIDENCE_THRESHOLD)
+        )
+        state["clean_context"] = context
+        state["grade"] = "yes" if top_score >= threshold else "no"
         state["status"] = "graded"
         state["answer_metadata"] = {
             "reason": "sufficient_context" if state["grade"] == "yes" else "low_confidence",
             "top_score": top_score,
-            "context_length": context_len,
+            "threshold": threshold,
+            "is_fallback": is_fallback,
         }
         return state
 
@@ -170,48 +188,117 @@ class ChatbotFlowBuilder:
             state["status"] = "rewrite_budget_exhausted"
             return state
 
-        current_query = state.get("current_query", "")
-        state["current_query"] = f"{current_query} relevant policy current version"
+        current_query = str(state.get("current_query", "") or "").strip()
+        rewritten_query = current_query
+        try:
+            rewritten = gemini_generate_content(
+                prompt=f"{CHATBOT_REWRITE_PROMPT}\n\nQuery: {current_query}",
+                model=get_settings().GEMINI_GENERATE_MODEL,
+                temperature=0.0,
+                system_instruction="Return only the rewritten query text.",
+            ).strip()
+            if rewritten:
+                rewritten_query = rewritten
+        except Exception:
+            # Deterministic fallback keeps rewrite behavior available during dependency failures.
+            rewritten_query = f"{current_query} relevant policy current version".strip()
+        state["active_query"] = rewritten_query
+        state["rewritten_query"] = rewritten_query
+        state["current_query"] = rewritten_query
         state["status"] = "query_rewritten"
         state["node_state"] = NodeState.RETRIEVAL.value
         return state
 
     def _answer(self, state: ChatState) -> ChatState:
-        docs = state.get("selected_chunks", []) or state.get("retrieved_docs", [])
+        docs = (
+            state.get("selected_chunks", [])
+            or state.get("retrieved_docs", [])
+            or []
+        )
+        if not docs:
+            state["fallback_reason"] = "no_documents"
+            return self._fallback(state)
+
         query = state.get("current_query", "")
-        context = state.get("clean_context", "")
+        context = self._build_context_from_chunks(docs)
+        state["clean_context"] = context
         if not context.strip():
-            state["status"] = "answer_skipped_no_clean_context"
+            state["fallback_reason"] = "no_clean_context"
             return self._fallback(state)
 
         citations = []
         for idx, doc in enumerate(docs[:5], start=1):
+            page_number = int(doc.get("page_number", doc.get("page", 0)) or 0)
             citations.append(
                 {
                     "citation_no": idx,
                     "document_id": doc.get("document_id", ""),
-                    "page_number": doc.get("page", 0),
-                    "chunk_text": doc.get("content", ""),
+                    "page_number": page_number,
+                    "chunk_text": doc.get("snippet", doc.get("content", "")),
                     "chunk_id": doc.get("chunk_id", ""),
-                    "source_title": doc.get("document_id", ""),
+                    "source_title": doc.get("source_title", doc.get("document_id", "")),
                 }
             )
 
         state["citations"] = citations
-        state["answer"] = self._generate_grounded_answer(query=query, context=context, citations=citations)
-        state["status"] = "answered"
+        if state.get("stream"):
+            # Streaming path: build the prompt now, defer token generation to the
+            # SSE response so the router can stream deltas without blocking here.
+            state["stream_prompt"] = self._build_answer_prompt(
+                query=query,
+                context=context,
+                citations=citations,
+            )
+            state["stream_ready"] = True
+            state["status"] = "success"
+            state["partial_success"] = False
+            state["answer"] = None
+            return state
+        try:
+            state["answer"] = self._generate_grounded_answer(
+                query=query,
+                context=context,
+                citations=citations,
+            )
+            state["status"] = "success"
+            state["partial_success"] = False
+        except Exception as exc:
+            state["answer"] = None
+            state["status"] = "partial_success"
+            state["partial_success"] = True
+            state["error"] = {
+                "code": "LLM_GENERATION_FAILED",
+                "message": "Answer generation failed after successful retrieval.",
+                "details": {"error": str(exc)},
+            }
         return state
 
     def _fallback(self, state: ChatState) -> ChatState:
         reason = state.get("fallback_reason") or state.get("resolution_reason", "no_valid_context")
-        state["answer"] = (
-            "I could not find enough authorized and relevant context in the current knowledge base. "
-            f"Resolution reason: {reason}. "
-            "Please refine the question or provide more specific document references."
+        abstain_reason = "no_context" if reason in {
+            "no_documents",
+            "no_clean_context",
+            "no_permission",
+            "no_valid_effective_document",
+            "empty_clean_context",
+        } else "low_confidence"
+        state["answer"] = None
+        state["abstain"] = True
+        state["abstain_reason"] = abstain_reason
+        state["status"] = "abstain"
+        state["answer_metadata"] = {
+            "reason": reason,
+            "abstain_reason": abstain_reason,
+        }
+        state["error"] = {
+            "code": "ABSTAINED",
+            "message": "Insufficient authorized context to answer confidently.",
+            "details": {"reason": reason},
+        }
+        state["clarification_prompt"] = (
+            "Can you provide more specific keywords, document title, or timeframe so I can retrieve the right policy?"
         )
         state["citations"] = []
-        state["status"] = "fallback_answered"
-        state["answer_metadata"] = {"reason": reason}
         return state
 
     def _route_after_router(self, state: ChatState) -> str:
@@ -239,26 +326,28 @@ class ChatbotFlowBuilder:
             return NodeState.FALLBACK_ANSWER.value
         return NodeState.RETRIEVAL.value
 
-    def _generate_grounded_answer(self, *, query: str, context: str, citations: list[dict[str, Any]]) -> str:
+    def _build_answer_prompt(self, *, query: str, context: str, citations: list[dict[str, Any]]) -> str:
         citation_block = "\n".join(
             f"[{citation['citation_no']}] doc={citation['document_id']} page={citation['page_number']}"
             for citation in citations
         )
-        prompt = (
+        return (
             f"{CHATBOT_ANSWER_PROMPT}\n\n"
             f"User question: {query}\n\n"
-            f"Context:\n{context}\n\n"
+            "You MUST cite evidence inline using [n] markers that map to the citations list.\n"
+            "Return one concise answer paragraph only.\n\n"
+            f"<context>\n{context}\n</context>\n\n"
             f"Citations:\n{citation_block}"
         )
-        try:
-            return gemini_generate_content(
-                prompt=prompt,
-                model=get_settings().GEMINI_CHAT_MODEL,
-                temperature=0.2,
-                system_instruction="You are a helpful assistant. Return only the final answer text.",
-            )
-        except Exception:
-            return self._build_answer_text(query=query, context=context, citations=citations)
+
+    def _generate_grounded_answer(self, *, query: str, context: str, citations: list[dict[str, Any]]) -> str:
+        prompt = self._build_answer_prompt(query=query, context=context, citations=citations)
+        return gemini_generate_content(
+            prompt=prompt,
+            model=get_settings().GEMINI_CHAT_MODEL,
+            temperature=0.2,
+            system_instruction=ANSWER_SYSTEM_INSTRUCTION,
+        )
 
     def _build_answer_text(self, *, query: str, context: str, citations: list[dict[str, Any]]) -> str:
         if not context.strip():
@@ -274,3 +363,74 @@ class ChatbotFlowBuilder:
             f"Context:\n{context}\n\n"
             f"Citations:\n{citation_block}"
         )
+
+    @staticmethod
+    def _estimate_tokens(text: str) -> int:
+        normalized = " ".join(str(text or "").split())
+        if not normalized:
+            return 0
+        # Gemini token budget approximation (roughly 4 chars/token for English-like text).
+        return max(1, len(normalized) // 4)
+
+    def _count_tokens_with_fallback(self, text: str) -> int:
+        normalized = " ".join(str(text or "").split())
+        if not normalized:
+            return 0
+        try:
+            return max(1, int(gemini_count_tokens(text=normalized, model=get_settings().GEMINI_CHAT_MODEL)))
+        except Exception:
+            return self._estimate_tokens(normalized)
+
+    def _truncate_to_budget(self, text: str, token_budget: int) -> str:
+        if token_budget <= 0:
+            return ""
+        estimated = self._estimate_tokens(text)
+        if estimated <= token_budget:
+            return text
+
+        max_chars = max(1, token_budget * 4)
+        candidate = text[:max_chars]
+        sentence_endings = [candidate.rfind("."), candidate.rfind("!"), candidate.rfind("?"), candidate.rfind("\n")]
+        cut_idx = max(sentence_endings)
+        if cut_idx > max_chars * 0.4:
+            return candidate[: cut_idx + 1].strip()
+        return candidate.strip()
+
+    def _build_context_from_chunks(self, chunks: list[dict[str, Any]]) -> str:
+        if not chunks:
+            return ""
+
+        token_budget = int(get_settings().MAX_CONTEXT_TOKENS or 30000)
+        if token_budget <= 0:
+            return ""
+
+        ordered_chunks = sorted(
+            chunks,
+            key=lambda item: float(item.get("normalized_score", item.get("score", 0.0)) or 0.0),
+            reverse=True,
+        )
+        context_parts: list[str] = []
+        used_tokens = 0
+
+        for index, chunk in enumerate(ordered_chunks):
+            chunk_text = str(chunk.get("content", "") or "").strip()
+            if not chunk_text:
+                continue
+            chunk_tokens = self._count_tokens_with_fallback(chunk_text)
+            remaining = token_budget - used_tokens
+            if remaining <= 0:
+                break
+
+            if chunk_tokens <= remaining:
+                context_parts.append(chunk_text)
+                used_tokens += chunk_tokens
+                continue
+
+            # Never skip the top-ranked chunk silently; include a bounded snippet.
+            if index == 0:
+                truncated = self._truncate_to_budget(chunk_text, remaining)
+                if truncated:
+                    context_parts.append(truncated)
+            break
+
+        return "\n\n".join(part for part in context_parts if part)

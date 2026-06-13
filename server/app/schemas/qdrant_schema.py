@@ -399,6 +399,7 @@ class HybridSearchRequest(BaseModel):
     sparse_limit: int = 20
     limit: int = 10
     role_allowed: Optional[List[str]] = None
+    document_ids: Optional[List[str]] = None
 
 
 class DeletePointsRequest(BaseModel):

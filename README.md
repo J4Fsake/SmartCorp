@@ -68,6 +68,15 @@ cp .env.docker.example .env.docker
 * `GEMINI_API_KEY` (ingestion summaries + embeddings; hỗ trợ key `AIza...` hoặc `AQ....`)
 * Dense embeddings dùng `gemini-embedding-2` (768 dims, cấu hình trong `server/.env` qua `GEMINI_EMBEDDING_*`). Sau khi đổi model, cần **re-ingest** tài liệu và có thể recreate Qdrant collection.
 * `OPENAI_API_KEY` (nếu dùng tính năng LLM)
+* Retrieval/RAG defaults:
+  * `RETRIEVAL_RERANKER=bge` (`none` để rollback nhanh, bỏ qua reranker)
+  * `OVERFETCH_MULTIPLIER=3`
+  * `RERANK_K=30`
+  * `MAX_CONTEXT_TOKENS=30000`
+  * `CONFIDENCE_THRESHOLD=0.55`
+  * `CONFIDENCE_THRESHOLD_FALLBACK=0.70`
+  * `RERANKER_TIMEOUT_SECONDS=2.5`
+  * `RERANKER_CONNECT_TIMEOUT_SECONDS=1.0`
 
 Workers đọc `server/.env` qua Docker (`env_file` + mount). Đặt `GEMINI_API_KEY` trong `server/.env` là đủ cho ingestion.
 
@@ -121,14 +130,23 @@ CELERY_BROKER_URL=redis://localhost:6379/0
 CELERY_RESULT_BACKEND=redis://localhost:6379/1
 ROLE_MANAGER_ALLOWLIST=admin,manager
 OPENAI_API_KEY=your-openai-api-key
+RETRIEVAL_RERANKER=bge
+OVERFETCH_MULTIPLIER=3
+RERANK_K=30
+MAX_CONTEXT_TOKENS=30000
+CONFIDENCE_THRESHOLD=0.55
+CONFIDENCE_THRESHOLD_FALLBACK=0.70
+RERANKER_TIMEOUT_SECONDS=2.5
+RERANKER_CONNECT_TIMEOUT_SECONDS=1.0
 ```
 
 Lưu ý: `OPENAI_API_KEY` là bắt buộc nếu bạn muốn chạy luồng ingest tài liệu (chunking/embedding).
+Nếu cần giảm rủi ro khi deploy retrieval mới, đặt `RETRIEVAL_RERANKER=none` để rollback sang RRF-only.
 
 Chạy migration và start API:
 ```bash
 alembic upgrade head
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8001
 ```
 
 Chạy worker (terminal khác, tuỳ chọn nhưng khuyến nghị khi ingest tài liệu):

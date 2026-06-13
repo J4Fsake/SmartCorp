@@ -3,7 +3,8 @@ alwaysApply: true
 ---
 
 <!-- SPECKIT START -->
-For additional context about technologies to be used, project structure,
-shell commands, and other important information, read
-`specs/001-ingestion-pipeline/plan.md`
+For project stack, OpenSpec workflow, and architecture context, read:
+- `openspec/config.yaml` (shared context + rules)
+- `adr/README.md` (architecture decisions index)
+- `AGENTS.md` (OpenSpec → Beads → Code workflow)
 <!-- SPECKIT END -->

@@ -1,7 +1,9 @@
 import time
 from typing import List, Optional
+from uuid import UUID, uuid4
 
-from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from app.core.qdrant_api import QdrantAPI
 from app.core.document_version_contract import build_version_ref
@@ -46,7 +48,7 @@ class QdrantService:
     ):
         db = SessionLocal()
         try:
-            citation_rows = []
+            citation_values = []
             for item in citations:
                 snippet = getattr(item, "snippet", None)
                 if not snippet:
@@ -60,17 +62,19 @@ class QdrantService:
                 block_id = getattr(item, "block_id", None)
                 if not block_id:
                     raise ValueError("citation.block_id is required")
-                normalized = DocumentCitation(
-                    document_id=document_id,
-                    page_number=item.page_number,
-                    chunk_id=chunk_id,
-                    block_id=block_id,
-                    source_type=str(source_type),
-                    snippet=snippet,
-                )
-                citation_rows.append(normalized)
+                citation_values.append({
+                    "id": uuid4(),
+                    "document_id": document_id,
+                    "document_version_id": document_version_id,
+                    "page_number": item.page_number,
+                    "chunk_id": chunk_id,
+                    "block_id": block_id,
+                    "source_type": str(source_type),
+                    "snippet": snippet,
+                    "source_hash": getattr(item, "source_hash", None),
+                })
 
-            evidence_rows = []
+            evidence_values = []
             for item in evidence:
                 source_hash = getattr(item, "source_hash", None)
                 if not source_hash:
@@ -81,56 +85,53 @@ class QdrantService:
                 block_id = getattr(item, "block_id", None)
                 if not block_id:
                     raise ValueError("evidence.block_id is required")
-                normalized = DocumentEvidence(
-                    document_id=document_id,
-                    page_number=item.page_number,
-                    chunk_id=chunk_id,
-                    block_id=block_id,
-                    source_type=str(getattr(item, "source_type", "text")),
-                    snippet=getattr(item, "snippet", "") or "",
-                    source_hash=source_hash,
-                )
-                evidence_rows.append(normalized)
+                evidence_values.append({
+                    "id": uuid4(),
+                    "document_id": document_id,
+                    "document_version_id": document_version_id,
+                    "page_number": item.page_number,
+                    "chunk_id": chunk_id,
+                    "block_id": block_id,
+                    "source_type": str(getattr(item, "source_type", "text")),
+                    "snippet": getattr(item, "snippet", "") or "",
+                    "source_hash": source_hash,
+                })
 
-            for row in citation_rows:
-                existing = (
-                    db.query(DocumentCitation)
-                    .filter(
-                        DocumentCitation.document_id == row.document_id,
-                        DocumentCitation.chunk_id == row.chunk_id,
-                    )
-                    .one_or_none()
+            if citation_values:
+                stmt = pg_insert(DocumentCitation).values(citation_values)
+                stmt = stmt.on_conflict_do_update(
+                    constraint="uq_document_citations_document_chunk",
+                    set_={
+                        "document_version_id": stmt.excluded.document_version_id,
+                        "page_number": stmt.excluded.page_number,
+                        "block_id": stmt.excluded.block_id,
+                        "source_type": stmt.excluded.source_type,
+                        "snippet": stmt.excluded.snippet,
+                        "source_hash": stmt.excluded.source_hash,
+                    },
                 )
-                if existing is None:
-                    db.add(row)
-                else:
-                    existing.page_number = row.page_number
-                    existing.source_type = row.source_type
+                db.execute(stmt)
 
-            for row in evidence_rows:
-                existing = (
-                    db.query(DocumentEvidence)
-                    .filter(
-                        DocumentEvidence.document_id == row.document_id,
-                        DocumentEvidence.chunk_id == row.chunk_id,
-                    )
-                    .one_or_none()
+            if evidence_values:
+                stmt = pg_insert(DocumentEvidence).values(evidence_values)
+                stmt = stmt.on_conflict_do_update(
+                    constraint="uq_document_evidence_document_chunk",
+                    set_={
+                        "document_version_id": stmt.excluded.document_version_id,
+                        "page_number": stmt.excluded.page_number,
+                        "block_id": stmt.excluded.block_id,
+                        "source_type": stmt.excluded.source_type,
+                        "snippet": stmt.excluded.snippet,
+                        "source_hash": stmt.excluded.source_hash,
+                    },
                 )
-                if existing is None:
-                    db.add(row)
-                else:
-                    existing.page_number = row.page_number
-                    existing.source_hash = row.source_hash
+                db.execute(stmt)
 
-            db.flush()
             db.commit()
             return {
-                "citations": len(citation_rows),
-                "evidence": len(evidence_rows),
+                "citations": len(citation_values),
+                "evidence": len(evidence_values),
             }
-        except IntegrityError:
-            db.rollback()
-            raise
         except Exception:
             db.rollback()
             raise
@@ -292,6 +293,7 @@ class QdrantService:
         sparse_limit: int = 20,
         limit: int = 10,
         role_allowed: Optional[List[str]] = None,
+        document_ids: Optional[List[str]] = None,
     ):
         body = HybridSearchRequest(
             dense_vector=dense_vector,
@@ -301,6 +303,7 @@ class QdrantService:
             sparse_limit=sparse_limit,
             limit=limit,
             role_allowed=role_allowed,
+            document_ids=document_ids,
         )
         return self.qdrant.hybrid_search(body)
 
@@ -364,9 +367,26 @@ class QdrantService:
         return {"citations": 0, "evidence": 0}
 
     def get_document_citations(self, document_id: str):
+        rows = self.get_document_citations_batch(document_ids=[document_id], chunk_ids=None)
+        return [row for row in rows if row.get("document_id") == str(document_id)]
+
+    def get_document_citations_batch(self, document_ids: List[str], chunk_ids: Optional[List[str]] = None):
+        normalized_doc_ids: list[UUID] = []
+        for doc_id in document_ids:
+            try:
+                normalized_doc_ids.append(UUID(str(doc_id)))
+            except Exception:
+                continue
+        if not normalized_doc_ids:
+            return []
+
+        normalized_chunk_ids = sorted({str(chunk_id).strip() for chunk_id in (chunk_ids or []) if str(chunk_id).strip()})
         db = SessionLocal()
         try:
-            citations = db.query(DocumentCitation).filter(DocumentCitation.document_id == document_id).all()
+            query = db.query(DocumentCitation).filter(DocumentCitation.document_id.in_(normalized_doc_ids))
+            if normalized_chunk_ids:
+                query = query.filter(DocumentCitation.chunk_id.in_(normalized_chunk_ids))
+            citations = query.all()
             return [
                 {
                     "document_id": str(item.document_id),
@@ -383,9 +403,26 @@ class QdrantService:
             db.close()
 
     def get_document_evidence(self, document_id: str):
+        rows = self.get_document_evidence_batch(document_ids=[document_id], chunk_ids=None)
+        return [row for row in rows if row.get("document_id") == str(document_id)]
+
+    def get_document_evidence_batch(self, document_ids: List[str], chunk_ids: Optional[List[str]] = None):
+        normalized_doc_ids: list[UUID] = []
+        for doc_id in document_ids:
+            try:
+                normalized_doc_ids.append(UUID(str(doc_id)))
+            except Exception:
+                continue
+        if not normalized_doc_ids:
+            return []
+
+        normalized_chunk_ids = sorted({str(chunk_id).strip() for chunk_id in (chunk_ids or []) if str(chunk_id).strip()})
         db = SessionLocal()
         try:
-            evidence_rows = db.query(DocumentEvidence).filter(DocumentEvidence.document_id == document_id).all()
+            query = db.query(DocumentEvidence).filter(DocumentEvidence.document_id.in_(normalized_doc_ids))
+            if normalized_chunk_ids:
+                query = query.filter(DocumentEvidence.chunk_id.in_(normalized_chunk_ids))
+            evidence_rows = query.all()
             return [
                 {
                     "document_id": str(item.document_id),

@@ -7,6 +7,7 @@ from uuid import UUID
 from app.core.chatbot_flow import ChatGraphDeps, ChatbotFlowBuilder
 from app.core.chatbot_contract import RetrievalContract
 from app.core.retrieval import RetrievalResult
+from app.core.langgraph_flow import NodeState
 from app.core.version_resolution import VersionResolutionResult
 from app.model.user import User
 
@@ -33,25 +34,17 @@ def _make_contract() -> RetrievalContract:
     )
 
 
-def test_answer_uses_clean_context_and_falls_back_when_missing():
+def test_answer_uses_clean_context_and_falls_back_when_missing(monkeypatch):
     result = RetrievalResult(
-        query="what is the policy",
         contract=_make_contract(),
-        qdrant_filter={},
-        role_filter={},
-        raw_results={},
-        documents=[],
         resolved_documents=[
             {
                 "document_id": "doc-1",
                 "chunk_id": "chunk-1",
                 "content": "Clean context content",
-                "page": 1,
-                "score": 0.9,
-                "parent_id": "p1",
-                "order": 1,
-                "effective_date": "2025-01-01T00:00:00+00:00",
-                "is_active": True,
+                "page_number": 1,
+                "normalized_score": 0.9,
+                "is_fallback": False,
             }
         ],
         version_resolution=VersionResolutionResult(
@@ -61,12 +54,9 @@ def test_answer_uses_clean_context_and_falls_back_when_missing():
                     "document_id": "doc-1",
                     "chunk_id": "chunk-1",
                     "content": "Clean context content",
-                    "page": 1,
-                    "score": 0.9,
-                    "parent_id": "p1",
-                    "order": 1,
-                    "effective_date": "2025-01-01T00:00:00+00:00",
-                    "is_active": True,
+                    "page_number": 1,
+                    "normalized_score": 0.9,
+                    "is_fallback": False,
                 }
             ],
             resolution_reason="latest_effective_cluster_selected",
@@ -80,12 +70,9 @@ def test_answer_uses_clean_context_and_falls_back_when_missing():
                 "document_id": "doc-1",
                 "chunk_id": "chunk-1",
                 "content": "Clean context content",
-                "page": 1,
-                "score": 0.9,
-                "parent_id": "p1",
-                "order": 1,
-                "effective_date": "2025-01-01T00:00:00+00:00",
-                "is_active": True,
+                "page_number": 1,
+                "normalized_score": 0.9,
+                "is_fallback": False,
             }
         ],
         clean_context="Clean context content",
@@ -104,13 +91,104 @@ def test_answer_uses_clean_context_and_falls_back_when_missing():
     assert state["clean_context"] == "Clean context content"
     assert state["resolution_reason"] == "latest_effective_cluster_selected"
 
+    from app.core import chatbot_flow as chatbot_flow_module
+    monkeypatch.setattr(chatbot_flow_module, "gemini_generate_content", lambda **_: "Grounded answer [1]")
     answered = builder._answer(state)
-    assert answered["status"] == "answered"
+    assert answered["status"] == "success"
     assert answered["answer"]
-    assert "Resolution reason" not in answered["answer"]
     assert answered["citations"][0]["chunk_text"] == "Clean context content"
 
     state["clean_context"] = ""
+    state["selected_chunks"] = []
+    state["retrieved_docs"] = []
     fallback = builder._answer(state)
-    assert fallback["status"] == "fallback_answered"
-    assert "Resolution reason" in fallback["answer"]
+    assert fallback["status"] == "abstain"
+    assert fallback["abstain_reason"] == "no_context"
+
+
+def test_rewrite_uses_llm_prompt_output(monkeypatch):
+    result = RetrievalResult(
+        contract=_make_contract(),
+        resolved_documents=[],
+        version_resolution=VersionResolutionResult(
+            selected_version_key="",
+            selected_documents=[],
+            resolution_reason="no_documents",
+            selected_clusters=[],
+            clean_context="",
+            cluster_summaries=[],
+        ),
+        selected_version_cluster={},
+        selected_chunks=[],
+        clean_context="",
+        resolution_reason="no_documents",
+    )
+
+    builder = ChatbotFlowBuilder(
+        ChatGraphDeps(
+            retrieval_service=DummyRetrievalService(result),
+            user_resolver=lambda state: _make_user(),
+            answer_builder=None,
+        )
+    )
+
+    from app.core import chatbot_flow as chatbot_flow_module
+
+    monkeypatch.setattr(
+        chatbot_flow_module,
+        "gemini_generate_content",
+        lambda **_: "What is the current leave policy for analysts?",
+    )
+    rewritten = builder._rewrite({"current_query": "wht leave polciy analyst"})
+    assert rewritten["rewritten_query"] == "What is the current leave policy for analysts?"
+    assert rewritten["status"] == "query_rewritten"
+    assert rewritten["node_state"] == "retrieval"
+
+
+def test_low_confidence_grades_to_abstain_after_retry_budget():
+    result = RetrievalResult(
+        contract=_make_contract(),
+        resolved_documents=[],
+        version_resolution=VersionResolutionResult(
+            selected_version_key="",
+            selected_documents=[],
+            resolution_reason="no_documents",
+            selected_clusters=[],
+            clean_context="",
+            cluster_summaries=[],
+        ),
+        selected_version_cluster={},
+        selected_chunks=[],
+        clean_context="",
+        resolution_reason="no_documents",
+    )
+    builder = ChatbotFlowBuilder(
+        ChatGraphDeps(
+            retrieval_service=DummyRetrievalService(result),
+            user_resolver=lambda state: _make_user(),
+            answer_builder=None,
+        )
+    )
+
+    state = {
+        "selected_chunks": [
+            {
+                "document_id": "doc-1",
+                "chunk_id": "chunk-1",
+                "content": "short context",
+                "normalized_score": 0.01,
+                "is_fallback": False,
+            }
+        ],
+        "retry_count": 3,
+    }
+    graded = builder._grade(state)
+    assert graded["grade"] == "no"
+    assert graded["answer_metadata"]["reason"] == "low_confidence"
+
+    next_node = builder._route_after_grade(graded)
+    assert next_node == NodeState.FALLBACK_ANSWER.value
+
+    fallback_state = builder._fallback(graded)
+    assert fallback_state["status"] == "abstain"
+    assert fallback_state["abstain_reason"] == "low_confidence"

@@ -12,9 +12,10 @@ Provides:
 
 from __future__ import annotations
 
+import json
 import logging
 import time
-from typing import Sequence
+from typing import Iterator, Sequence
 
 import requests
 
@@ -24,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_GENERATE_URL = f"{GEMINI_API_BASE}/{{model}}:generateContent"
+GEMINI_STREAM_GENERATE_URL = f"{GEMINI_API_BASE}/{{model}}:streamGenerateContent?alt=sse"
+GEMINI_COUNT_TOKENS_URL = f"{GEMINI_API_BASE}/{{model}}:countTokens"
 _PLACEHOLDER_KEY = "your_gemini_api_key_here"
 _NOT_CONFIGURED_MSG = (
     "GEMINI_API_KEY is not configured. Please set a valid key in your .env file."
@@ -256,3 +259,88 @@ def gemini_generate_content(
         return text.strip()
     except (KeyError, IndexError, TypeError) as exc:
         raise GeminiError(f"Gemini returned unexpected response structure: {data}") from exc
+
+
+def gemini_stream_generate_content(
+    *,
+    prompt: str,
+    model: str | None = None,
+    temperature: float = 0.0,
+    system_instruction: str | None = None,
+    timeout: int = 60,
+) -> Iterator[str]:
+    """
+    Stream Gemini generateContent output token-by-token via the SSE endpoint.
+
+    Yields incremental text deltas as they arrive. Raises GeminiError on a
+    non-200 status before any tokens are produced; mid-stream transport errors
+    propagate so the caller can surface a partial-failure to the client.
+
+    See https://ai.google.dev/gemini-api/docs/text-generation#streaming.
+    """
+    if model is None:
+        model = get_settings().GEMINI_CHAT_MODEL
+    url = GEMINI_STREAM_GENERATE_URL.format(model=model)
+    headers = gemini_auth_headers()
+
+    payload: dict = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": temperature},
+    }
+    if system_instruction:
+        payload["system_instruction"] = {"parts": [{"text": system_instruction}]}
+
+    with requests.post(url, json=payload, headers=headers, timeout=timeout, stream=True) as response:
+        if response.status_code != 200:
+            raise GeminiError(
+                f"Gemini streamGenerateContent failed: status={response.status_code}, body={response.text}"
+            )
+        for raw_line in response.iter_lines(decode_unicode=True):
+            if not raw_line or not raw_line.startswith("data:"):
+                continue
+            data_str = raw_line[len("data:"):].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            try:
+                parts = chunk["candidates"][0]["content"]["parts"]
+            except (KeyError, IndexError, TypeError):
+                continue
+            for part in parts:
+                text = part.get("text")
+                if text:
+                    yield text
+
+
+def gemini_count_tokens(*, text: str, model: str | None = None) -> int:
+    """
+    Count tokens for text using Gemini's countTokens endpoint.
+
+    Falls back to caller-level approximation when unavailable/errors.
+    """
+    if model is None:
+        model = get_settings().GEMINI_CHAT_MODEL
+    url = GEMINI_COUNT_TOKENS_URL.format(model=model)
+    headers = gemini_auth_headers()
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": text}],
+            }
+        ]
+    }
+    response = requests.post(url, json=payload, headers=headers, timeout=30)
+    if response.status_code != 200:
+        raise GeminiError(
+            f"Gemini countTokens failed: status={response.status_code}, body={response.text}"
+        )
+
+    data = response.json()
+    token_count = data.get("totalTokens")
+    if not isinstance(token_count, int):
+        raise GeminiError(f"Gemini countTokens returned invalid response: {data}")
+    return token_count

@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy.exc import InvalidRequestError
 
 from app.db.database import SessionLocal
-from app.model import DocumentCitation, IngestionJob, IngestionJobStage, User
+from app.model import DocumentCitation, DocumentEvidence, IngestionJob, IngestionJobStage, User
 from app.schemas.qdrant_schema import Point
 from app.services.ingestion_service import IngestionService
 from app.services.qdrant_service import QdrantService
@@ -19,7 +19,8 @@ class StubChunkingService:
         self._processed_chunks = processed_chunks
         self._raise_partition = raise_partition
 
-    def partition_document(self, _file_path):
+    def partition_document(self, _file_path, filename=None):
+        del filename
         if self._raise_partition:
             raise self._raise_partition
         return {"elements": self._elements}
@@ -68,6 +69,7 @@ class StubQdrantService:
                 "snippet": chunk.get("text", "hello world"),
                 "block_id": metadata.get("block_id", "b1"),
                 "confidence": 1.0,
+                "source_hash": metadata.get("source_hash", "h1"),
             },
         )
 
@@ -270,8 +272,8 @@ def test_ingestion_citation_and_evidence_are_emitted(tmp_path, role_allowed):
 
     assert len(out["citations"]) == 1
     assert len(out["evidence"]) == 1
-    assert out["citations"][0]["block_id"] == "b1"
-    assert out["evidence"][0]["block_id"] == "b1"
+    assert out["citations"][0]["block_id"].startswith("doc-cite:1:0:")
+    assert out["evidence"][0]["block_id"].startswith("doc-cite:1:0:")
     assert out["citations"][0]["source_type"] == "text"
     assert out["evidence"][0]["source_type"] == "text"
     assert out["evidence"][0]["source_hash"] == "h1"
@@ -407,35 +409,15 @@ def test_document_citation_model_enforces_unique_chunk_identity():
 
 
 def test_replace_document_citations_and_evidence_deduplicates_existing_rows(monkeypatch):
-    class FakeQuery:
-        def __init__(self, existing=None):
-            self.existing = existing
-
-        def filter(self, *args, **kwargs):
-            return self
-
-        def one_or_none(self):
-            return self.existing
-
-        def all(self):
-            return []
-
     class FakeSession:
         def __init__(self):
-            self.added = []
+            self.executed = []
             self.committed = False
             self.rolled_back = False
             self.closed = False
-            self.existing = None
 
-        def query(self, model):
-            return FakeQuery(existing=self.existing)
-
-        def add(self, row):
-            self.added.append(row)
-
-        def flush(self):
-            pass
+        def execute(self, stmt):
+            self.executed.append(stmt)
 
         def commit(self):
             self.committed = True
@@ -450,25 +432,13 @@ def test_replace_document_citations_and_evidence_deduplicates_existing_rows(monk
     monkeypatch.setattr("app.services.qdrant_service.SessionLocal", lambda: fake_db)
 
     service = QdrantService(host="http://example.invalid", collection="docs")
-    citation = Point._validate_required_citation_fields(
-        Point._normalize_chunk_metadata(
-            chunk={"type": "text", "chunk_id": "chunk-1", "text": "hello"},
-            document_id="doc-1",
-            document_version_id="doc-1",
-            upload_date=0,
-            effective_date=0,
-            role_allowed=["admin"],
-        )[1]
-    )
-    evidence = Point._validate_required_evidence_fields(
-        Point._normalize_chunk_metadata(
-            chunk={"type": "text", "chunk_id": "chunk-1", "text": "hello"},
-            document_id="doc-1",
-            document_version_id="doc-1",
-            upload_date=0,
-            effective_date=0,
-            role_allowed=["admin"],
-        )[2]
+    _, citation, evidence = Point._normalize_chunk_metadata(
+        chunk={"type": "text", "chunk_id": "chunk-1", "text": "hello"},
+        document_id="doc-1",
+        document_version_id="doc-1",
+        upload_date=0,
+        effective_date=0,
+        role_allowed=["admin"],
     )
 
     result = service.replace_document_citations_and_evidence(
@@ -479,6 +449,66 @@ def test_replace_document_citations_and_evidence_deduplicates_existing_rows(monk
     )
 
     assert result == {"citations": 1, "evidence": 1}
+    # one execute per table (citations + evidence)
+    assert len(fake_db.executed) == 2
+    assert fake_db.committed is True
+    assert fake_db.closed is True
+
+
+def test_replace_document_citations_and_evidence_persists_required_version_fields(monkeypatch):
+    class FakeSession:
+        def __init__(self):
+            self.executed = []
+            self.committed = False
+            self.closed = False
+
+        def execute(self, stmt):
+            self.executed.append(stmt)
+
+        def commit(self):
+            self.committed = True
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    fake_db = FakeSession()
+    monkeypatch.setattr("app.services.qdrant_service.SessionLocal", lambda: fake_db)
+
+    service = QdrantService(host="http://example.invalid", collection="docs")
+    _, citation, evidence = Point._normalize_chunk_metadata(
+        chunk={
+            "type": "text",
+            "chunk_id": "chunk-1",
+            "text": "hello world",
+            "source_hash": "h-1",
+            "block_id": "b-1",
+            "page": 1,
+        },
+        document_id="doc-1",
+        document_version_id="doc-1-v2",
+        upload_date=0,
+        effective_date=0,
+        role_allowed=["admin"],
+    )
+
+    # Verify the normalized objects carry the fields that will be persisted
+    assert citation.document_version_id == "doc-1-v2"
+    assert citation.source_hash == "h-1"
+    assert evidence.document_version_id == "doc-1-v2"
+    assert evidence.source_hash == "h-1"
+
+    service.replace_document_citations_and_evidence(
+        document_id="doc-1",
+        document_version_id="doc-1-v2",
+        citations=[citation],
+        evidence=[evidence],
+    )
+
+    # upsert emits one execute per table; session must be committed and closed
+    assert len(fake_db.executed) == 2
     assert fake_db.committed is True
     assert fake_db.closed is True
 

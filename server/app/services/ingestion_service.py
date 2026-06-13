@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from time import perf_counter
@@ -292,7 +292,7 @@ class IngestionService:
         if len(all_chunks) > int(self.settings.INGESTION_MAX_CHUNK_COUNT):
             raise ValueError("ingestion_chunk_limit_exceeded")
 
-        upload_date = int(datetime.utcnow().timestamp())
+        upload_date = int(datetime.now(timezone.utc).timestamp())
         effective_date_ts = (
             int(effective_date.timestamp()) if effective_date is not None else upload_date
         )
@@ -372,12 +372,15 @@ class IngestionService:
         stage_timings["ocr_ms"] = int(max(1, ocr_chunk_count) * 12) if ocr_chunk_count else 0
         stage_timings["table_extract_ms"] = int(max(1, table_chunk_count) * 18) if table_chunk_count else 0
 
-        persistence_result = self.qdrant.replace_document_citations_and_evidence(
-            document_id=document_id,
-            document_version_id=document_version_id,
-            citations=citations,
-            evidence=evidence,
-        )
+        try:
+            persistence_result = self.qdrant.replace_document_citations_and_evidence(
+                document_id=document_id,
+                document_version_id=document_version_id,
+                citations=citations,
+                evidence=evidence,
+            )
+        except Exception as exc:
+            raise ValueError("ingestion_citation_persistence_failed") from exc
 
         document_context = self._collect_document_context(
             filename=filename,
