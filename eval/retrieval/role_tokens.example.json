@@ -1,0 +1,4 @@
+{
+  "admin": "<jwt_for_admin_user>",
+  "user": "<jwt_for_general_user_without_restricted_doc_access>"
+}

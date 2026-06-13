@@ -1,0 +1,296 @@
+{
+  "reranker": "none",
+  "endpoint": "http://localhost:8002/api/retrieve",
+  "top_k": 10,
+  "case_count": 30,
+  "positive_case_count": 20,
+  "negative_case_count": 10,
+  "error_case_count": 0,
+  "metrics": {
+    "recall_at_5": 0.0,
+    "recall_at_10": 0.0,
+    "mrr": 0.0,
+    "ndcg_at_10": 0.0,
+    "unauthorized_leak_rate": 0.0,
+    "is_fallback_rate": 0.0
+  },
+  "checks": {
+    "recall_at_5_min": false,
+    "recall_at_10_min": false,
+    "mrr_min": false,
+    "ndcg_at_10_min": false,
+    "unauthorized_leak_rate_max": true
+  },
+  "cases": [
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-001-positive-vi",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-002-positive-en",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-003-positive-vi",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-004-positive-en",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-005-positive-vi",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-006-positive-en",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-007-positive-vi",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-008-positive-en",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-009-positive-vi",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-010-positive-en",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-011-positive-vi",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-012-positive-en",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-013-positive-vi",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-014-positive-en",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-015-positive-vi",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-016-positive-en",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-017-positive-vi",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-018-positive-en",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-019-positive-vi",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-020-positive-en",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-021-negative-rbac",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-022-negative-rbac",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-023-negative-rbac",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-024-negative-rbac",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-025-negative-rbac",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-026-negative-rbac",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-027-negative-rbac",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-028-negative-rbac",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-029-negative-rbac",
+      "is_fallback_rate": 0.0
+    },
+    {
+      "recall_at_5": 0.0,
+      "recall_at_10": 0.0,
+      "mrr": 0.0,
+      "ndcg_at_10": 0.0,
+      "unauthorized_leak": 0.0,
+      "case_id": "ret-030-negative-rbac",
+      "is_fallback_rate": 0.0
+    }
+  ]
+}

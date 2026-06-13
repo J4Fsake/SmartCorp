@@ -35,3 +35,8 @@ Thumbs.db
 .vscode/
 .idea/
 
+# Retrieval eval — local secrets & generated artifacts
+eval/retrieval/role_tokens.json
+eval/retrieval/corpus_manifest.json
+eval/retrieval/**/__pycache__/
+

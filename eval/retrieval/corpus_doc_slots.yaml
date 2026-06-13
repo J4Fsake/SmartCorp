@@ -1,0 +1,19 @@
+# Logical document slots used by golden_retrieval.jsonl.
+# Run export_corpus_manifest.py against your indexed DB, then apply_corpus_manifest.py
+# to replace these template UUIDs with live corpus IDs.
+
+version: 1
+
+slots:
+  hr_policy:
+    template_document_id: "6535786c-c5c9-4851-87eb-86ba5e00af56"
+    description: "HR / leave / personnel policies"
+  it_remote:
+    template_document_id: "1bf19569-019e-436b-b642-60a3a56dfa47"
+    description: "IT / remote work / onboarding"
+  procurement_ops:
+    template_document_id: "3ebc37d7-52cd-4a86-a76d-44cece56694b"
+    description: "Procurement / operations / engineering standards"
+  finance_security:
+    template_document_id: "3a27a0ba-567f-4e96-91c5-05d696ee9a92"
+    description: "Finance / security / compliance"
