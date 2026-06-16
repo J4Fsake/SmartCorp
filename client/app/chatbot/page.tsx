@@ -1,86 +1,148 @@
-import {Header} from '@/components/HeaderChatBot';
+'use client';
+
+import { useCallback, useEffect, useState } from 'react';
+
+import { Header } from '@/components/HeaderChatBot';
 import SideBar from '@/components/SideBar';
 import { ChatArea } from '@/components/ChatArea';
 import { InsightsPanel } from '@/components/InsightsPanel';
-import { User, Query, Message, FlowNode, Source } from '@/lib/types';
+import { AuthUser, getCurrentUser } from '@/lib/auth-api';
+import { askChatbot } from '@/lib/chat-api';
+import { ChatUiMessage } from '@/lib/types';
 
-const MOCK_USER: User = {
-  name: 'Alex Rivera',
-  role: 'System Admin',
-  avatar: 'https://picsum.photos/seed/alex/100/100',
-};
+let messageCounter = 0;
+function nextId(prefix: string): string {
+  messageCounter += 1;
+  return `${prefix}-${messageCounter}`;
+}
 
-const MOCK_QUERIES: Query[] = [
-  { id: '1', title: 'HR-05 Leave Policy', isActive: true },
-  { id: '2', title: 'QT-01 Execution Steps' },
-  { id: '3', title: 'Onboarding Guide' },
-];
+export default function ChatbotPage() {
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [messages, setMessages] = useState<ChatUiMessage[]>([]);
+  const [threadId, setThreadId] = useState<string | null>(null);
+  const [isSending, setIsSending] = useState(false);
 
-const MOCK_MESSAGES: Message[] = [
-  {
-    id: 'm1',
-    role: 'user',
-    content: 'What are the exact steps for process QT-01?',
-  },
-  {
-    id: 'm2',
-    role: 'ai',
-    content: (
-      <>
-        <h3 className="font-bold text-slate-900 mb-4">QT-01 Execution Steps</h3>
-        <div className="space-y-4 text-sm leading-relaxed text-slate-500">
-          <div className="flex gap-4">
-            <span className="flex-shrink-0 w-6 h-6 rounded-lg bg-slate-50 flex items-center justify-center font-bold text-slate-900 text-xs border border-slate-500/10">1</span>
-            <p><strong className="text-slate-900">Initiate Environment Setup:</strong> Ensure all containerized services are initialized via the Orchestrator panel in the V3 production environment.</p>
-          </div>
-          <div className="flex gap-4">
-            <span className="flex-shrink-0 w-6 h-6 rounded-lg bg-slate-50 flex items-center justify-center font-bold text-slate-900 text-xs border border-slate-500/10">2</span>
-            <p><strong className="text-slate-900">Validation Loop:</strong> Run the integrity check script <code className="bg-slate-50 text-slate-900 px-1.5 py-0.5 rounded border border-slate-500/10 font-mono text-[11px]">/bin/check_v2.sh</code> to confirm node heartbeat synchronization.</p>
-          </div>
-          <div className="flex gap-4">
-            <span className="flex-shrink-0 w-6 h-6 rounded-lg bg-slate-50 flex items-center justify-center font-bold text-slate-900 text-xs border border-slate-500/10">3</span>
-            <p><strong className="text-slate-900">Final Deployment:</strong> Execute the primary deployment command and monitor the &apos;Process Ready&apos; signal before closing the session.</p>
-          </div>
-        </div>
-      </>
-    ),
-  },
-];
+  useEffect(() => {
+    let mounted = true;
+    getCurrentUser()
+      .then((u) => {
+        if (mounted) setUser(u);
+      })
+      .catch(() => {
+        // 401s are handled by the route guard; ignore here.
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
-const MOCK_NODES: FlowNode[] = [
-  {
-    id: 'n1',
-    title: 'Router Agent',
-    description: 'Classified as Process Execution Query',
-    status: 'completed',
-  },
-  {
-    id: 'n2',
-    title: 'Self-Correction Loop',
-    description: 'Query transformed for better accuracy',
-    status: 'active',
-  },
-  {
-    id: 'n3',
-    title: 'Retrieval Engine',
-    description: 'Hybrid Search & Re-ranking applied',
-    status: 'pending',
-  },
-];
+  const handleNewChat = useCallback(() => {
+    if (isSending) return;
+    setMessages([]);
+    setThreadId(null);
+  }, [isSending]);
 
-const MOCK_SOURCES: Source[] = [
-  { id: 's1', title: 'PDF: QT-01 v2.1', type: 'pdf', url: '#' },
-  { id: 's2', title: 'Table: Execution Steps', type: 'table', url: '#' },
-];
+  const runAsk = useCallback(
+    async (text: string, assistantId: string) => {
+      setIsSending(true);
 
-export default function Home() {
+      const patchAssistant = (patch: Partial<ChatUiMessage>) => {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantId ? { ...m, ...patch } : m)),
+        );
+      };
+
+      try {
+        const result = await askChatbot(
+          text,
+          { threadId: threadId ?? undefined, stream: true },
+          {
+            onToken: (delta) => {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantId ? { ...m, content: m.content + delta } : m,
+                ),
+              );
+            },
+          },
+        );
+
+        if (result.thread_id) {
+          setThreadId(result.thread_id);
+        }
+
+        const displayContent =
+          result.status === 'clarify'
+            ? result.clarification_prompt ?? ''
+            : result.answer ?? '';
+
+        patchAssistant({
+          content: displayContent,
+          status: result.status,
+          abstainReason: result.abstain_reason,
+          citations: result.citations,
+          isStreaming: false,
+          error: result.status === 'error',
+          retryText: text,
+        });
+      } catch {
+        patchAssistant({
+          content: '',
+          status: 'error',
+          isStreaming: false,
+          error: true,
+          retryText: text,
+        });
+      } finally {
+        setIsSending(false);
+      }
+    },
+    [threadId],
+  );
+
+  const handleSend = useCallback(
+    (text: string) => {
+      if (isSending) return;
+
+      const userMsg: ChatUiMessage = { id: nextId('u'), role: 'user', content: text };
+      const assistantId = nextId('a');
+      const assistantMsg: ChatUiMessage = {
+        id: assistantId,
+        role: 'ai',
+        content: '',
+        isStreaming: true,
+      };
+      setMessages((prev) => [...prev, userMsg, assistantMsg]);
+      void runAsk(text, assistantId);
+    },
+    [isSending, runAsk],
+  );
+
+  const handleRetry = useCallback(
+    (assistantId: string, text: string) => {
+      if (isSending) return;
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantId
+            ? { ...m, content: '', status: undefined, error: false, isStreaming: true }
+            : m,
+        ),
+      );
+      void runAsk(text, assistantId);
+    },
+    [isSending, runAsk],
+  );
+
+  const latestCitations =
+    [...messages].reverse().find((m) => m.role === 'ai' && (m.citations?.length ?? 0) > 0)?.citations ?? [];
+
   return (
     <div className="bg-white font-sans text-slate-900 h-screen flex flex-col overflow-hidden">
       <Header />
       <main className="flex flex-1 overflow-hidden">
-        <SideBar queries={MOCK_QUERIES} user={MOCK_USER} />
-        <ChatArea messages={MOCK_MESSAGES} />
-        <InsightsPanel nodes={MOCK_NODES} sources={MOCK_SOURCES} />
+        <SideBar user={user} onNewChat={handleNewChat} />
+        <ChatArea messages={messages} onSend={handleSend} onRetry={handleRetry} isSending={isSending} />
+        <InsightsPanel citations={latestCitations} />
       </main>
     </div>
   );
