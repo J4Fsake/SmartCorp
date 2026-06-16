@@ -1,44 +1,19 @@
-export interface User {
-  name: string;
-  role: string;
-  avatar: string;
-}
+import type { LucideIcon } from 'lucide-react';
+import type { ChatStatus, ChatCitationResponse, AbstainReason } from './chat-api';
 
-export interface Query {
-  id: string;
-  title: string;
-  isActive?: boolean;
-}
-
-export interface Message {
+// Real chat message held in page.tsx state.
+export interface ChatUiMessage {
   id: string;
   role: 'user' | 'ai';
-  content: React.ReactNode;
-  timestamp?: string;
+  content: string;
+  status?: ChatStatus;
+  abstainReason?: AbstainReason | null;
+  citations?: ChatCitationResponse[];
+  isStreaming?: boolean;
+  error?: boolean;
+  // The user text that produced this assistant turn, kept so an error turn can retry.
+  retryText?: string;
 }
-
-// Interfaces for Nodes and Edges as requested
-export interface FlowNode {
-  id: string;
-  title: string;
-  description: string;
-  status: 'completed' | 'active' | 'pending';
-}
-
-export interface FlowEdge {
-  id: string;
-  source: string;
-  target: string;
-}
-
-export interface Source {
-  id: string;
-  title: string;
-  type: 'pdf' | 'table' | 'link';
-  url: string;
-}
-
-import { LucideIcon } from 'lucide-react';
 
 export interface KpiMetric {
   id: string;
