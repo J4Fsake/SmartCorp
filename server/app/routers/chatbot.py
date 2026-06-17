@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.chatbot_contract import ChatbotContractService
@@ -33,6 +34,9 @@ from app.services.qdrant_service import QdrantService
 
 router = APIRouter(prefix="/chatbot", tags=["chatbot"])
 logger = logging.getLogger(__name__)
+
+# Assistant message statuses that are clarify-only — excluded from history
+_CLARIFY_STATUSES = {"clarification_generated", "needs_clarification"}
 
 
 def _build_embedding_service() -> EmbeddingService:
@@ -74,6 +78,68 @@ def _resolve_thread_id(*, db: Session | None, current_user: User, requested_thre
     return str(uuid4())
 
 
+def _load_history_turns(
+    *,
+    db: Session,
+    thread_id: str,
+    current_user: User,
+    max_turns: int,
+) -> list[dict]:
+    """Load last N turns (user+assistant pairs) for contextualize, excluding clarify-only assistant turns.
+
+    Must be called BEFORE persisting the current user message so the current
+    turn is not included in the history passed to contextualize.
+    """
+    try:
+        thread_uuid = UUID(thread_id)
+    except ValueError:
+        return []
+
+    # Load recent messages ordered oldest-first for pairing; fetch more than needed
+    # to account for clarify turns that will be filtered out.
+    messages = (
+        db.query(Message)
+        .filter(Message.thread_id == thread_uuid)
+        .order_by(Message.created_at.desc())
+        .limit(max_turns * 4)
+        .all()
+    )
+    messages = list(reversed(messages))
+
+    turns: list[dict] = []
+    i = 0
+    while i < len(messages) and len(turns) < max_turns:
+        msg = messages[i]
+        if msg.role == "user":
+            # Look for the immediately following assistant message
+            assistant_msg = messages[i + 1] if i + 1 < len(messages) and messages[i + 1].role == "assistant" else None
+
+            # 3.5 — skip clarify-only assistant turns (no real citations, clarify status)
+            if assistant_msg is not None:
+                is_clarify = (
+                    not assistant_msg.citations  # empty citations
+                    # Status stored in content is not reliable here; use citation emptiness
+                    # as the primary signal per design D10
+                )
+                if is_clarify:
+                    i += 2
+                    continue
+
+            user_content = msg.content[:500]
+            turn: dict = {"role": "user", "content": user_content}
+            turns.append(turn)
+
+            if assistant_msg is not None:
+                turns.append({"role": "assistant", "content": assistant_msg.content[:800]})
+                i += 2
+            else:
+                i += 1
+        else:
+            i += 1
+
+    return turns
+
+
 def _persist_message(
     *,
     db: Session | None,
@@ -81,13 +147,23 @@ def _persist_message(
     thread_id: str,
     role: str,
     content: str,
-) -> None:
+    is_new_thread: bool = False,
+    first_user_message: str | None = None,
+) -> tuple[str, str] | None:
+    """Persist a message row and return (thread_id, message_id).
+
+    Uses db.flush() — NOT db.commit(). The caller is responsible for committing
+    so citations can be written in the same transaction as the assistant message.
+
+    For user messages on a new thread, pass is_new_thread=True and
+    first_user_message to auto-generate threads.title.
+    """
     if db is None:
-        return
+        return None
     try:
         thread_uuid = UUID(thread_id)
     except ValueError:
-        return
+        return None
 
     thread = (
         db.query(Thread)
@@ -95,12 +171,21 @@ def _persist_message(
         .one_or_none()
     )
     if thread is None:
-        thread = Thread(id=thread_uuid, user_id=current_user.id)
+        title: str | None = None
+        if is_new_thread and first_user_message:
+            title = first_user_message[:50]
+        thread = Thread(id=thread_uuid, user_id=current_user.id, title=title)
         db.add(thread)
         db.flush()
 
-    db.add(Message(thread_id=thread.id, role=role, content=content))
-    db.commit()
+    # 3.3 — explicit updated_at so sidebar sort reflects new activity
+    thread.updated_at = func.now()
+
+    message = Message(thread_id=thread.id, role=role, content=content)
+    db.add(message)
+    db.flush()
+
+    return str(thread.id), str(message.id)
 
 
 def _sse_event(event: str, data: dict) -> str:
@@ -161,13 +246,18 @@ def _stream_answer(
     if should_persist:
         stream_db = SessionLocal()
         try:
-            _persist_message(
+            result = _persist_message(
                 db=stream_db,
                 current_user=current_user,
                 thread_id=thread_id,
                 role="assistant",
                 content=answer_text,
             )
+            if result is not None:
+                stream_db.commit()
+        except Exception:  # noqa: BLE001
+            stream_db.rollback()
+            raise
         finally:
             stream_db.close()
     yield _sse_event(
@@ -201,18 +291,36 @@ def ask_chatbot(
     qdrant_service: QdrantService = Depends(get_qdrant_service),
 ):
     started_at = time.perf_counter()
+    settings = get_settings()
+    is_new_thread = not bool(payload.thread_id)
     thread_id = _resolve_thread_id(
         db=db,
         current_user=current_user,
         requested_thread_id=payload.thread_id,
     )
+
+    # 3.1 — load history BEFORE persisting user message to exclude current turn
+    history_turns: list[dict] = []
+    if db is not None and not is_new_thread:
+        history_turns = _load_history_turns(
+            db=db,
+            thread_id=thread_id,
+            current_user=current_user,
+            max_turns=settings.CONVERSATION_HISTORY_TURNS,
+        )
+
+    # Persist user message (flush only — commit happens after assistant message + citations)
     _persist_message(
         db=db,
         current_user=current_user,
         thread_id=thread_id,
         role="user",
         content=payload.message,
+        is_new_thread=is_new_thread,
+        first_user_message=payload.message if is_new_thread else None,
     )
+    if db is not None:
+        db.commit()
 
     retrieval_service = _build_retrieval_service(db, qdrant_service)
     flow = ChatbotFlowBuilder(
@@ -233,6 +341,7 @@ def ask_chatbot(
         retrieval_contract=contract,
     )
     state["stream"] = bool(payload.stream)
+    state["history_turns"] = history_turns
 
     result_state = flow.invoke(state)
     route = str(result_state.get("route", ""))
@@ -262,6 +371,8 @@ def ask_chatbot(
             role="assistant",
             content=clarification_prompt,
         )
+        if db is not None:
+            db.commit()
         latency_ms = int((time.perf_counter() - started_at) * 1000)
         logger.info(
             "chat_audit",
@@ -293,9 +404,9 @@ def ask_chatbot(
         for item in result_state.get("selected_chunks", [])
     ]
     raw_status = str(result_state.get("status", "error"))
-    status = raw_status if raw_status in {"success", "abstain", "partial_success"} else "error"
+    status_val = raw_status if raw_status in {"success", "abstain", "partial_success"} else "error"
 
-    if payload.stream and status == "success" and result_state.get("stream_ready"):
+    if payload.stream and status_val == "success" and result_state.get("stream_ready"):
         response_thread_id = str(result_state.get("session_id", thread_id))
         rewritten_query = str(result_state.get("rewritten_query", "") or "")
         return StreamingResponse(
@@ -315,7 +426,7 @@ def ask_chatbot(
         )
 
     error_payload = result_state.get("error")
-    if status in {"abstain", "partial_success", "error"}:
+    if status_val in {"abstain", "partial_success", "error"}:
         if isinstance(error_payload, dict):
             error = ChatError.model_validate(error_payload)
         else:
@@ -324,13 +435,13 @@ def ask_chatbot(
         error = None
 
     response = ChatResponse(
-        status=status,  # type: ignore[arg-type]
+        status=status_val,  # type: ignore[arg-type]
         thread_id=str(result_state.get("session_id", thread_id)),
         answer=result_state.get("answer"),
         citations=citations,
         retrieved_chunks=retrieved_chunks,
         partial_success=bool(result_state.get("partial_success", False)),
-        abstain=status == "abstain",
+        abstain=status_val == "abstain",
         clarify=False,
         abstain_reason=result_state.get("abstain_reason"),
         error=error,
@@ -342,6 +453,8 @@ def ask_chatbot(
         role="assistant",
         content=response.answer or "",
     )
+    if db is not None:
+        db.commit()
     latency_ms = int((time.perf_counter() - started_at) * 1000)
     logger.info(
         "chat_audit",
