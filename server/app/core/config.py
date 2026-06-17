@@ -122,6 +122,8 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("COHERE_API_KEY", "COHERE_KEY"),
     )
     COHERE_RERANK_MODEL: str = "rerank-v3.5"
+    CONVERSATION_HISTORY_TURNS: int = 5
+    CONTEXTUALIZE_TIMEOUT_MS: int = 5000
 
     @property
     def gemini_embedding_model_resource(self) -> str:

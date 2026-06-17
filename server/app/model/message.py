@@ -17,3 +17,4 @@ class Message(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     thread = relationship("Thread", back_populates="messages")
+    citations = relationship("MessageCitation", back_populates="message", cascade="all, delete-orphan")

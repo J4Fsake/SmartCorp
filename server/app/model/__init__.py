@@ -6,6 +6,7 @@ from app.model.document_permission import DocumentPermission
 from app.model.ingestion_job import IngestionJob
 from app.model.ingestion_job_stage import IngestionJobStage
 from app.model.message import Message
+from app.model.message_citation import MessageCitation
 from app.model.role import Role
 from app.model.thread import Thread
 from app.model.user import User
@@ -22,4 +23,5 @@ __all__ = [
     "IngestionJobStage",
     "Thread",
     "Message",
+    "MessageCitation",
 ]
