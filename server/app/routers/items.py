@@ -19,6 +19,7 @@ from app.model.document import Document
 from app.model.document_membership import DocumentMembership
 from app.model.document_permission import DocumentPermission
 from app.model.ingestion_job import IngestionJob
+from app.model.message_citation import MessageCitation
 from app.model.role import Role
 from app.model.user import User
 from app.schemas.document import (
@@ -229,6 +230,13 @@ def _mark_document_deleted(db: Session, document: Document, error_message: str |
 	document.deleted_at = datetime.now(timezone.utc)
 	document.error_message = error_message
 	db.add(document)
+	# §5.1 — convergence point for ALL soft-delete paths (explicit delete + reupload
+	# supersede). Mark historical citations of this document as orphaned so reopened
+	# threads can disable the source link. §5.2 — only citations are touched; the
+	# assistant message text is never modified.
+	db.query(MessageCitation).filter(MessageCitation.document_id == document.id).update(
+		{MessageCitation.is_orphaned: True}, synchronize_session=False
+	)
 
 
 @router.post("", response_model=ConfirmDocumentUploadResponse)
