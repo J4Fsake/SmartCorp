@@ -229,10 +229,18 @@ class ChatbotFlowBuilder:
         citations = []
         for idx, doc in enumerate(docs[:5], start=1):
             page_number = int(doc.get("page_number", doc.get("page", 0)) or 0)
+            # 4.1b — propagate block_id from the nested retrieval citation metadata
+            # and document_version_id (null until ingestion produces it). These are
+            # snapshot fields persisted to message_citations; deep-links may not
+            # resolve against newer document versions.
+            citation_meta = doc.get("citation") or {}
+            block_id = doc.get("block_id") or citation_meta.get("block_id") or None
             citations.append(
                 {
                     "citation_no": idx,
                     "document_id": doc.get("document_id", ""),
+                    "document_version_id": doc.get("document_version_id") or None,
+                    "block_id": block_id,
                     "page_number": page_number,
                     "chunk_text": doc.get("snippet", doc.get("content", "")),
                     "chunk_id": doc.get("chunk_id", ""),

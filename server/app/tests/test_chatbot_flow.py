@@ -192,3 +192,54 @@ def test_low_confidence_grades_to_abstain_after_retry_budget():
     fallback_state = builder._fallback(graded)
     assert fallback_state["status"] == "abstain"
     assert fallback_state["abstain_reason"] == "low_confidence"
+
+
+def test_answer_propagates_block_id_and_version_into_citations(monkeypatch):
+    """4.1b — block_id is lifted from nested retrieval citation metadata and
+    document_version_id is carried through (null when ingestion omits it)."""
+    chunk = {
+        "document_id": "doc-1",
+        "chunk_id": "chunk-1",
+        "content": "Clean context content",
+        "page_number": 2,
+        "normalized_score": 0.9,
+        "is_fallback": False,
+        "source_title": "Policy Handbook",
+        "citation": {"block_id": "block-42"},
+    }
+    result = RetrievalResult(
+        contract=_make_contract(),
+        resolved_documents=[chunk],
+        version_resolution=VersionResolutionResult(
+            selected_version_key="doc-1:v1",
+            selected_documents=[chunk],
+            resolution_reason="latest_effective_cluster_selected",
+            selected_clusters=[{"version_key": "doc-1:v1", "documents": []}],
+            clean_context="Clean context content",
+            cluster_summaries=[],
+        ),
+        selected_version_cluster={"version_key": "doc-1:v1"},
+        selected_chunks=[chunk],
+        clean_context="Clean context content",
+        resolution_reason="latest_effective_cluster_selected",
+    )
+
+    builder = ChatbotFlowBuilder(
+        ChatGraphDeps(
+            retrieval_service=DummyRetrievalService(result),
+            user_resolver=lambda state: _make_user(),
+            answer_builder=None,
+        )
+    )
+
+    from app.core import chatbot_flow as chatbot_flow_module
+
+    monkeypatch.setattr(chatbot_flow_module, "gemini_generate_content", lambda **_: "Grounded answer [1]")
+    state = builder._retrieval({"current_query": "what is the policy"})
+    answered = builder._answer(state)
+
+    citation = answered["citations"][0]
+    assert citation["block_id"] == "block-42"
+    # document_version_id is present in the dict even when retrieval omits it
+    assert "document_version_id" in citation
+    assert citation["document_version_id"] is None

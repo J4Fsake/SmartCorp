@@ -19,6 +19,7 @@ from app.core.langgraph_flow import Route, init_chat_state
 from app.core.retrieval import RetrievalService
 from app.db.database import SessionLocal, get_db
 from app.model.message import Message
+from app.model.message_citation import MessageCitation
 from app.model.thread import Thread
 from app.model.user import User
 from app.schemas.retrieval import (
@@ -188,6 +189,50 @@ def _persist_message(
     return str(thread.id), str(message.id)
 
 
+def _persist_citations(
+    *,
+    db: Session,
+    message_id: str,
+    citations: list[dict],
+) -> None:
+    """Insert citation snapshots for an assistant message in the caller's transaction.
+
+    Idempotent (4.4): existing citations for the message are deleted first so a
+    re-persist of the same (thread_id, message_id) replaces rather than duplicates.
+    Does NOT commit — the caller commits message + citations atomically (D7).
+    """
+    try:
+        message_uuid = UUID(message_id)
+    except ValueError:
+        return
+
+    db.query(MessageCitation).filter(MessageCitation.message_id == message_uuid).delete(
+        synchronize_session=False
+    )
+
+    for item in citations:
+        document_id = str(item.get("document_id", "") or "").strip()
+        if not document_id:
+            continue
+        try:
+            document_uuid = UUID(document_id)
+        except ValueError:
+            continue
+        db.add(
+            MessageCitation(
+                message_id=message_uuid,
+                document_id=document_uuid,
+                document_version_id=item.get("document_version_id") or None,
+                chunk_id=str(item.get("chunk_id", "") or ""),
+                block_id=item.get("block_id") or None,
+                citation_no=int(item.get("citation_no", 0) or 0),
+                page_number=int(item["page_number"]) if item.get("page_number") is not None else None,
+                source_title=item.get("source_title") or None,
+                snippet=item.get("chunk_text") if item.get("chunk_text") is not None else item.get("snippet"),
+            )
+        )
+
+
 def _sse_event(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
@@ -199,6 +244,7 @@ def _stream_answer(
     thread_id: str,
     prompt: str,
     citations: list[ChatCitationResponse],
+    citation_records: list[dict],
     retrieved_chunks: list[RetrievalChunkResponse],
     started_at: float,
     original_message: str,
@@ -254,6 +300,14 @@ def _stream_answer(
                 content=answer_text,
             )
             if result is not None:
+                # Stream path is only entered on retrieval success, so citations are
+                # always persisted (4.3) — partial_success (mid-stream LLM failure)
+                # keeps the retrieved citations alongside partial content.
+                _persist_citations(
+                    db=stream_db,
+                    message_id=result[1],
+                    citations=citation_records,
+                )
                 stream_db.commit()
         except Exception:  # noqa: BLE001
             stream_db.rollback()
@@ -416,6 +470,7 @@ def ask_chatbot(
                 thread_id=response_thread_id,
                 prompt=str(result_state.get("stream_prompt", "") or ""),
                 citations=citations,
+                citation_records=list(result_state.get("citations", [])),
                 retrieved_chunks=retrieved_chunks,
                 started_at=started_at,
                 original_message=payload.message,
@@ -446,7 +501,7 @@ def ask_chatbot(
         abstain_reason=result_state.get("abstain_reason"),
         error=error,
     )
-    _persist_message(
+    persist_result = _persist_message(
         db=db,
         current_user=current_user,
         thread_id=response.thread_id,
@@ -454,6 +509,14 @@ def ask_chatbot(
         content=response.answer or "",
     )
     if db is not None:
+        # 4.2 — persist rule keyed on retrieval success, not answer text:
+        # success/partial_success carry retrieved citations; abstain/clarify do not.
+        if persist_result is not None and status_val in {"success", "partial_success"}:
+            _persist_citations(
+                db=db,
+                message_id=persist_result[1],
+                citations=list(result_state.get("citations", [])),
+            )
         db.commit()
     latency_ms = int((time.perf_counter() - started_at) * 1000)
     logger.info(
