@@ -336,6 +336,7 @@ def contextualize_query_node(state: ChatState) -> ChatState:
     """
     import logging
     import threading
+    import time
 
     logger = logging.getLogger(__name__)
 
@@ -348,6 +349,10 @@ def contextualize_query_node(state: ChatState) -> ChatState:
     if not history_turns and not has_noise:
         state["contextualized_query"] = original_query
         state["active_query"] = original_query
+        state["answer_metadata"] = {
+            **(state.get("answer_metadata", {}) or {}),
+            "contextualize_latency_ms": 0,
+        }
         state["status"] = "contextualize_skipped"
         return state
 
@@ -384,8 +389,10 @@ def contextualize_query_node(state: ChatState) -> ChatState:
             pass  # handled below via contextualized is None
 
     thread = threading.Thread(target=_call, daemon=True)
+    call_started = time.perf_counter()
     thread.start()
     thread.join(timeout=timeout_s)
+    contextualize_latency_ms = int((time.perf_counter() - call_started) * 1000)
 
     if contextualized is None:
         # 2.10 — degrade path: LLM timed out or errored
@@ -401,6 +408,7 @@ def contextualize_query_node(state: ChatState) -> ChatState:
     state["answer_metadata"] = {
         **(state.get("answer_metadata", {}) or {}),
         "contextualize_degraded": error_occurred,
+        "contextualize_latency_ms": contextualize_latency_ms,
     }
     state["status"] = "query_contextualized"
     return state

@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.chatbot_contract import ChatbotContractService
 from app.core.chatbot_flow import ANSWER_SYSTEM_INSTRUCTION, ChatGraphDeps, ChatbotFlowBuilder
@@ -37,9 +37,6 @@ from app.services.qdrant_service import QdrantService
 
 router = APIRouter(prefix="/chatbot", tags=["chatbot"])
 logger = logging.getLogger(__name__)
-
-# Assistant message statuses that are clarify-only — excluded from history
-_CLARIFY_STATUSES = {"clarification_generated", "needs_clarification"}
 
 
 def _build_embedding_service() -> EmbeddingService:
@@ -102,6 +99,7 @@ def _load_history_turns(
     # to account for clarify turns that will be filtered out.
     messages = (
         db.query(Message)
+        .options(joinedload(Message.citations))
         .filter(Message.thread_id == thread_uuid)
         .order_by(Message.created_at.desc())
         .limit(max_turns * 4)
@@ -251,6 +249,9 @@ def _stream_answer(
     started_at: float,
     original_message: str,
     rewritten_query: str,
+    contextualized_query: str,
+    contextualize_degraded: bool,
+    contextualize_latency_ms: int,
 ) -> Iterator[str]:
     yield _sse_event(
         "metadata",
@@ -330,7 +331,11 @@ def _stream_answer(
         extra={
             "user_id": str(current_user.id),
             "original_message": original_message,
+            # 2.2 — align stream audit with non-stream: record all query layers
+            "contextualized_query": contextualized_query,
             "rewritten_query": rewritten_query,
+            "contextualize_degraded": contextualize_degraded,
+            "contextualize_latency_ms": contextualize_latency_ms,
             "thread_id": thread_id,
             "status": final_status,
             "citation_ids": [f"{item.document_id}:{item.chunk_id}" for item in citations],
@@ -441,6 +446,9 @@ def ask_chatbot(
                 "contextualize_degraded": bool(
                     (result_state.get("answer_metadata") or {}).get("contextualize_degraded", False)
                 ),
+                "contextualize_latency_ms": int(
+                    (result_state.get("answer_metadata") or {}).get("contextualize_latency_ms", 0) or 0
+                ),
                 "thread_id": response.thread_id,
                 "status": response.status,
                 "citation_ids": [],
@@ -470,6 +478,7 @@ def ask_chatbot(
     if payload.stream and status_val == "success" and result_state.get("stream_ready"):
         response_thread_id = str(result_state.get("session_id", thread_id))
         rewritten_query = str(result_state.get("rewritten_query", "") or "")
+        stream_meta = result_state.get("answer_metadata") or {}
         return StreamingResponse(
             _stream_answer(
                 should_persist=db is not None,
@@ -482,6 +491,9 @@ def ask_chatbot(
                 started_at=started_at,
                 original_message=payload.message,
                 rewritten_query=rewritten_query,
+                contextualized_query=str(result_state.get("contextualized_query", "") or ""),
+                contextualize_degraded=bool(stream_meta.get("contextualize_degraded", False)),
+                contextualize_latency_ms=int(stream_meta.get("contextualize_latency_ms", 0) or 0),
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -536,6 +548,9 @@ def ask_chatbot(
             "rewritten_query": str(result_state.get("rewritten_query", "") or ""),
             "contextualize_degraded": bool(
                 (result_state.get("answer_metadata") or {}).get("contextualize_degraded", False)
+            ),
+            "contextualize_latency_ms": int(
+                (result_state.get("answer_metadata") or {}).get("contextualize_latency_ms", 0) or 0
             ),
             "thread_id": response.thread_id,
             "status": response.status,
