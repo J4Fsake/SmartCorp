@@ -7,6 +7,9 @@ from sqlalchemy.orm import Session
 
 from app.model.document import Document
 from app.model.message_citation import MessageCitation
+from app.model.message import Message
+
+_REDACTED_CONTENT = "[Nội dung không khả dụng — bạn không còn quyền xem tài liệu nguồn của câu trả lời này.]"
 
 
 def resolve_active_document_ids(db: Session, document_ids: set[UUID]) -> set[UUID]:
@@ -75,3 +78,61 @@ def render_citation(citation: MessageCitation, active_document_ids: set[UUID]) -
     if is_citation_orphaned(citation, active_document_ids):
         return redact_orphaned_citation(citation)
     return citation_to_dict(citation)
+
+
+def should_mask_message(
+    citations: list[MessageCitation],
+    active_document_ids: set[UUID],
+    allowed_document_ids: set[UUID],
+) -> bool:
+    """§6.3 — return True if the assistant message should be redacted.
+
+    Masking fires when the user has lost access to ANY non-orphaned source
+    document.  Citations whose document is already orphaned (deleted) are
+    excluded from the access check — they are handled by orphan redaction
+    (§5/§5.4) and do not trigger masking.
+
+    An answer whose every citation is orphaned is NOT masked; the caller
+    renders orphaned citations per §5.4 and keeps the answer text intact.
+    """
+    for citation in citations:
+        # Skip citations where the document is gone/inactive — handled by §5.
+        if is_citation_orphaned(citation, active_document_ids):
+            continue
+        # Non-orphaned citation: user must still have access.
+        if citation.document_id not in allowed_document_ids:
+            return True
+    return False
+
+
+def render_message(
+    message: Message,
+    active_document_ids: set[UUID],
+    allowed_document_ids: set[UUID],
+) -> dict:
+    """Render one message for the thread-detail response, applying §6 masking
+    and §5/§5.4 orphan redaction.
+
+    - assistant messages: apply masking (§6.3) then citation rendering (§5.3/§5.4)
+    - user messages: no masking, no citations
+    """
+    is_assistant = message.role == "assistant"
+    citations_out: list[dict] = []
+    is_redacted = False
+
+    if is_assistant and message.citations:
+        if should_mask_message(message.citations, active_document_ids, allowed_document_ids):
+            is_redacted = True
+        else:
+            citations_out = [
+                render_citation(c, active_document_ids) for c in message.citations
+            ]
+
+    return {
+        "id": str(message.id),
+        "role": message.role,
+        "content": _REDACTED_CONTENT if is_redacted else message.content,
+        "is_redacted": is_redacted,
+        "citations": citations_out,
+        "created_at": message.created_at.isoformat() if message.created_at else None,
+    }

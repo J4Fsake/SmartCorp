@@ -17,6 +17,7 @@ from app.core.config import get_settings
 from app.core.dependencies import get_current_user, get_qdrant_service
 from app.core.langgraph_flow import Route, init_chat_state
 from app.core.retrieval import RetrievalService
+from app.core.thread_view import render_message, resolve_active_document_ids
 from app.db.database import SessionLocal, get_db
 from app.model.message import Message
 from app.model.message_citation import MessageCitation
@@ -29,6 +30,7 @@ from app.schemas.retrieval import (
     ChatResponse,
     RetrievalChunkResponse,
 )
+from app.schemas.thread import ThreadDetailResponse, ThreadListItem, ThreadListResponse
 from app.services.embedding_service import EmbeddingService
 from app.services.gemini_client import gemini_stream_generate_content
 from app.services.qdrant_service import QdrantService
@@ -542,3 +544,104 @@ def ask_chatbot(
         },
     )
     return response
+
+
+@router.get("/threads", response_model=ThreadListResponse)
+def list_threads(
+    limit: int = 20,
+    offset: int = 0,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """§7.1 — list the current user's threads, newest first."""
+    total = db.query(Thread).filter(Thread.user_id == current_user.id).count()
+    threads = (
+        db.query(Thread)
+        .filter(Thread.user_id == current_user.id)
+        .order_by(Thread.updated_at.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return ThreadListResponse(
+        threads=[
+            ThreadListItem(id=str(t.id), title=t.title, updated_at=t.updated_at)
+            for t in threads
+        ],
+        total=total,
+    )
+
+
+@router.get("/threads/{thread_id}", response_model=ThreadDetailResponse)
+def get_thread(
+    thread_id: str,
+    before: str | None = None,
+    limit: int = 50,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """§7.2 — full thread with messages, orphan redaction (§5), and permission
+    masking (§6).  Cursor pagination via ?before=<message_id>&limit=<n>.
+    """
+    try:
+        thread_uuid = UUID(thread_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Thread not found.")
+
+    thread = (
+        db.query(Thread)
+        .filter(Thread.id == thread_uuid, Thread.user_id == current_user.id)
+        .one_or_none()
+    )
+    if thread is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Thread not found.")
+
+    # Cursor pagination: fetch limit+1 to detect has_more
+    msg_query = (
+        db.query(Message)
+        .filter(Message.thread_id == thread_uuid)
+        .order_by(Message.created_at.asc())
+    )
+    if before:
+        try:
+            before_uuid = UUID(before)
+            anchor = db.query(Message).filter(Message.id == before_uuid).one_or_none()
+            if anchor is not None:
+                msg_query = msg_query.filter(Message.created_at < anchor.created_at)
+        except ValueError:
+            pass
+
+    messages = msg_query.limit(limit + 1).all()
+    has_more = len(messages) > limit
+    if has_more:
+        messages = messages[:limit]
+
+    next_cursor = str(messages[0].id) if has_more and messages else None
+
+    # §6.2 — resolve contract ONCE; dedupe non-orphaned document_ids across the thread
+    all_document_ids: set[UUID] = set()
+    for msg in messages:
+        for c in msg.citations:
+            all_document_ids.add(c.document_id)
+
+    active_document_ids = resolve_active_document_ids(db, all_document_ids)
+
+    # §6.1 — full contract (membership + role + lifecycle)
+    contract = ChatbotContractService.resolve_retrieval_contract(db, current_user)
+    allowed_document_ids = contract.allowed_document_ids
+
+    rendered_messages = [
+        render_message(msg, active_document_ids, allowed_document_ids)
+        for msg in messages
+    ]
+
+    return ThreadDetailResponse(
+        id=str(thread.id),
+        title=thread.title,
+        created_at=thread.created_at,
+        updated_at=thread.updated_at,
+        messages=rendered_messages,
+        has_more=has_more,
+        next_cursor=next_cursor,
+    )
+

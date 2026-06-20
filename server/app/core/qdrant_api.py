@@ -222,7 +222,7 @@ class QdrantAPI:
             "filter": {
                 "must": [
                     {
-                        "key": "document_id",
+                        "key": "citation.document_id",
                         "match": {"value": document_id},
                     }
                 ]
