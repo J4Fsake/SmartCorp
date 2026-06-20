@@ -433,7 +433,12 @@ def ask_chatbot(
             extra={
                 "user_id": str(current_user.id),
                 "original_message": payload.message,
+                # 2.2 — audit log records all three query layers
+                "contextualized_query": str(result_state.get("contextualized_query", "") or ""),
                 "rewritten_query": str(result_state.get("rewritten_query", "") or ""),
+                "contextualize_degraded": bool(
+                    (result_state.get("answer_metadata") or {}).get("contextualize_degraded", False)
+                ),
                 "thread_id": response.thread_id,
                 "status": response.status,
                 "citation_ids": [],
@@ -524,7 +529,12 @@ def ask_chatbot(
         extra={
             "user_id": str(current_user.id),
             "original_message": payload.message,
+            # 2.2 — audit log records all three query layers; contextualized_query NOT in public response
+            "contextualized_query": str(result_state.get("contextualized_query", "") or ""),
             "rewritten_query": str(result_state.get("rewritten_query", "") or ""),
+            "contextualize_degraded": bool(
+                (result_state.get("answer_metadata") or {}).get("contextualize_degraded", False)
+            ),
             "thread_id": response.thread_id,
             "status": response.status,
             "citation_ids": [f"{item.document_id}:{item.chunk_id}" for item in response.citations],

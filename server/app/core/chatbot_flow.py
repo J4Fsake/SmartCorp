@@ -6,7 +6,7 @@ from typing import Any, Callable
 from langgraph.graph import END, START, StateGraph
 
 from app.core.config import get_settings
-from app.core.langgraph_flow import ChatState, NodeState, clarify_query_node, router_node
+from app.core.langgraph_flow import ChatState, NodeState, clarify_query_node, contextualize_query_node, router_node
 from app.prompts import CHATBOT_ANSWER_PROMPT, CHATBOT_REWRITE_PROMPT
 from app.core.retrieval import RetrievalResult, RetrievalService
 from app.model.user import User
@@ -35,6 +35,7 @@ class ChatbotFlowBuilder:
         graph_builder = StateGraph(ChatState)
 
         graph_builder.add_node(NodeState.AUTH_CONTEXT_LOADER.value, self._auth_context_loader)
+        graph_builder.add_node(NodeState.CONTEXTUALIZE_QUERY.value, contextualize_query_node)
         graph_builder.add_node(NodeState.INTENT_ROUTER.value, router_node)
         graph_builder.add_node(NodeState.CLARIFY_QUERY.value, clarify_query_node)
         graph_builder.add_node(NodeState.RETRIEVAL.value, self._retrieval)
@@ -44,14 +45,16 @@ class ChatbotFlowBuilder:
         graph_builder.add_node(NodeState.ANSWER.value, self._answer)
         graph_builder.add_node(NodeState.FALLBACK_ANSWER.value, self._fallback)
 
+        # 2.1 — graph order: AUTH → CONTEXTUALIZE_QUERY → INTENT_ROUTER → {CLARIFY | RETRIEVAL | FALLBACK}
         graph_builder.add_edge(START, NodeState.AUTH_CONTEXT_LOADER.value)
-        graph_builder.add_edge(NodeState.AUTH_CONTEXT_LOADER.value, NodeState.INTENT_ROUTER.value)
+        graph_builder.add_edge(NodeState.AUTH_CONTEXT_LOADER.value, NodeState.CONTEXTUALIZE_QUERY.value)
+        graph_builder.add_edge(NodeState.CONTEXTUALIZE_QUERY.value, NodeState.INTENT_ROUTER.value)
+        # 2.1b — INTENT_ROUTER only routes to CLARIFY / RETRIEVAL / FALLBACK; REWRITE edge removed
         graph_builder.add_conditional_edges(
             NodeState.INTENT_ROUTER.value,
             self._route_after_router,
             {
                 NodeState.CLARIFY_QUERY.value: NodeState.CLARIFY_QUERY.value,
-                NodeState.REWRITE_QUERY.value: NodeState.REWRITE_QUERY.value,
                 NodeState.RETRIEVAL.value: NodeState.RETRIEVAL.value,
                 NodeState.FALLBACK_ANSWER.value: NodeState.FALLBACK_ANSWER.value,
             },
@@ -92,7 +95,12 @@ class ChatbotFlowBuilder:
 
     def _retrieval(self, state: ChatState) -> ChatState:
         user = self.deps.user_resolver(state)
-        query = state.get("active_query") or state.get("current_query", "")
+        # 2.2 — retrieval reads contextualized_query (history MUST NOT enter embed/BM25)
+        query = (
+            state.get("contextualized_query")
+            or state.get("active_query")
+            or state.get("current_query", "")
+        )
         state["current_query"] = query
         result = self.deps.retrieval_service.search(user=user, query=query, top_k=5)
         state["retrieved_docs"] = result.resolved_documents
@@ -188,11 +196,15 @@ class ChatbotFlowBuilder:
             state["status"] = "rewrite_budget_exhausted"
             return state
 
-        current_query = str(state.get("current_query", "") or "").strip()
-        rewritten_query = current_query
+        # 2.2 — grade-retry rewrite reads contextualized_query and writes ONLY rewritten_query.
+        # MUST NOT overwrite current_query / active_query / original_query.
+        base_query = str(
+            state.get("contextualized_query") or state.get("current_query", "") or ""
+        ).strip()
+        rewritten_query = base_query
         try:
             rewritten = gemini_generate_content(
-                prompt=f"{CHATBOT_REWRITE_PROMPT}\n\nQuery: {current_query}",
+                prompt=f"{CHATBOT_REWRITE_PROMPT}\n\nQuery: {base_query}",
                 model=get_settings().GEMINI_GENERATE_MODEL,
                 temperature=0.0,
                 system_instruction="Return only the rewritten query text.",
@@ -200,11 +212,11 @@ class ChatbotFlowBuilder:
             if rewritten:
                 rewritten_query = rewritten
         except Exception:
-            # Deterministic fallback keeps rewrite behavior available during dependency failures.
-            rewritten_query = f"{current_query} relevant policy current version".strip()
-        state["active_query"] = rewritten_query
+            rewritten_query = f"{base_query} relevant policy current version".strip()
         state["rewritten_query"] = rewritten_query
-        state["current_query"] = rewritten_query
+        # active_query drives the next retrieval pass; original_query and contextualized_query
+        # remain unchanged so audit log can record all three layers (2.8).
+        state["active_query"] = rewritten_query
         state["status"] = "query_rewritten"
         state["node_state"] = NodeState.RETRIEVAL.value
         return state
@@ -219,7 +231,11 @@ class ChatbotFlowBuilder:
             state["fallback_reason"] = "no_documents"
             return self._fallback(state)
 
-        query = state.get("current_query", "")
+        # 2.2 — answer uses contextualized_query (standalone rewrite) as the displayed question
+        query = (
+            state.get("contextualized_query")
+            or state.get("current_query", "")
+        )
         context = self._build_context_from_chunks(docs)
         state["clean_context"] = context
         if not context.strip():
