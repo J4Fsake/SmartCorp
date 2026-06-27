@@ -12,6 +12,7 @@ from app.core.config import get_settings
 from app.prompts import (
     CHATBOT_ANSWER_PROMPT,
     CHATBOT_CLARIFY_PROMPT,
+    CHATBOT_CONTEXTUALIZE_PROMPT,
     CHATBOT_FALLBACK_PROMPT,
     CHATBOT_REWRITE_PROMPT,
     CHATBOT_ROUTER_PROMPT,
@@ -20,6 +21,7 @@ from app.prompts import (
 
 class NodeState(str, Enum):
     AUTH_CONTEXT_LOADER = "auth_context_loader"
+    CONTEXTUALIZE_QUERY = "contextualize_query"
     INTENT_ROUTER = "intent_router"
     CLARIFY_QUERY = "clarify_query"
     RETRIEVAL = "retrieval"
@@ -99,10 +101,16 @@ class ChatState(TypedDict, total=False):
     role_id: str
     role_name: str
     messages: list[MessageItem]
+    # Query layers (2.2): original_query is immutable after client send;
+    # contextualized_query is the standalone rewrite used by router/retrieval/clarify;
+    # rewritten_query is only written by the grade-retry rewrite node.
     original_query: str
+    contextualized_query: str
     rewritten_query: str
     active_query: str
     current_query: str
+    # History loaded before persisting user message (2.9)
+    history_turns: list[dict]
     retrieved_docs: list[RetrievedDocumentItem]
     allowed_document_ids: list[str]
     selected_version_cluster: dict[str, Any]
@@ -307,11 +315,119 @@ def init_chat_state(
     )
 
 
+# Shared constant: typo/noise markers used by BOTH the contextualize skip check
+# and the router fallback. Extracted to prevent drift (2.5).
+REWRITE_MARKERS: list[str] = ["plz", "pls", "policyy", "comapny", "polciy", "contsact", "explane", "relevent"]
+
+
+def contextualize_query_node(state: ChatState) -> ChatState:
+    """
+    Rewrite the user query into a standalone question using conversation history
+    and clean any typos/noise (2.1). Placed before intent_router so the router
+    and all downstream nodes always receive a self-contained, clean query.
+
+    Skip conditions (2.5):
+    - history is empty AND the query contains no noise markers from REWRITE_MARKERS.
+    On skip, contextualized_query is set to original_query verbatim.
+
+    Degrade path (2.10): on LLM timeout or error, set contextualized_query =
+    original_query, flag answer_metadata["contextualize_degraded"] = True, log
+    at WARNING level, and continue — MUST NOT raise HTTP 503.
+    """
+    import logging
+    import threading
+    import time
+
+    logger = logging.getLogger(__name__)
+
+    original_query = (state.get("original_query") or state.get("current_query") or "").strip()
+    history_turns: list[dict] = state.get("history_turns") or []
+
+    # 2.5 — skip when history is empty AND no noise markers detected
+    normalized_query = " ".join(original_query.lower().split())
+    has_noise = any(marker in normalized_query for marker in REWRITE_MARKERS)
+    if not history_turns and not has_noise:
+        state["contextualized_query"] = original_query
+        state["active_query"] = original_query
+        state["answer_metadata"] = {
+            **(state.get("answer_metadata", {}) or {}),
+            "contextualize_latency_ms": 0,
+        }
+        state["status"] = "contextualize_skipped"
+        return state
+
+    # Build history block for prompt
+    history_lines: list[str] = []
+    for turn in history_turns:
+        role = turn.get("role", "user")
+        content = turn.get("content", "").strip()
+        if content:
+            history_lines.append(f"{role}: {content}")
+    history_text = "\n".join(history_lines) if history_lines else "(none)"
+
+    prompt = CHATBOT_CONTEXTUALIZE_PROMPT.format(history=history_text, query=original_query)
+    settings = get_settings()
+    timeout_s = (settings.CONTEXTUALIZE_TIMEOUT_MS or 5000) / 1000.0
+
+    contextualized: str | None = None
+    error_occurred = False
+
+    def _call() -> None:
+        nonlocal contextualized
+        try:
+            from app.services.gemini_client import gemini_generate_content
+
+            result = gemini_generate_content(
+                prompt=prompt,
+                model=settings.GEMINI_GENERATE_MODEL,
+                temperature=0.0,
+                system_instruction="Return only the rewritten standalone query.",
+            ).strip()
+            if result:
+                contextualized = result
+        except Exception:
+            pass  # handled below via contextualized is None
+
+    thread = threading.Thread(target=_call, daemon=True)
+    call_started = time.perf_counter()
+    thread.start()
+    thread.join(timeout=timeout_s)
+    contextualize_latency_ms = int((time.perf_counter() - call_started) * 1000)
+
+    if contextualized is None:
+        # 2.10 — degrade path: LLM timed out or errored
+        error_occurred = True
+        logger.warning(
+            "contextualize_query degrade: LLM did not return in %.1fs — using original_query",
+            timeout_s,
+        )
+        contextualized = original_query
+
+    state["contextualized_query"] = contextualized
+    state["active_query"] = contextualized
+    state["answer_metadata"] = {
+        **(state.get("answer_metadata", {}) or {}),
+        "contextualize_degraded": error_occurred,
+        "contextualize_latency_ms": contextualize_latency_ms,
+    }
+    state["status"] = "query_contextualized"
+    return state
+
+
 def router_node(state: ChatState) -> ChatState:
     """
-    LLM-assisted router with structured decision output.
+    LLM-assisted router. Consumes contextualized_query (2.1) — the standalone
+    rewrite produced by contextualize_query_node — so the router never sees
+    raw follow-up fragments. REWRITE action is no longer emitted; noisy queries
+    are cleaned by contextualize before reaching here (2.1b).
     """
-    query = (state.get("active_query") or state.get("current_query") or "").strip()
+    # 2.1 — router MUST consume contextualized_query, not raw current_query
+    query = (
+        state.get("contextualized_query")
+        or state.get("active_query")
+        or state.get("current_query")
+        or ""
+    ).strip()
     if not query:
         state["route"] = Route.FALLBACK.value
         state["intent"] = Route.FALLBACK.value
@@ -333,6 +449,9 @@ def router_node(state: ChatState) -> ChatState:
     state["intent_confidence"] = confidence
     state["answer_metadata"] = {**(state.get("answer_metadata", {}) or {}), "router_reason": reason}
 
+    # 2.1b — REWRITE is deprecated at this router; map it to RETRIEVAL since
+    # contextualize_query_node already cleaned typos. Only CLARIFY / RETRIEVAL /
+    # FALLBACK are valid edges out of intent_router.
     if action == QueryAction.CLARIFY.value:
         state["route"] = Route.CLARIFICATION_REQUIRED.value
         state["intent"] = Route.CLARIFICATION_REQUIRED.value
@@ -340,13 +459,6 @@ def router_node(state: ChatState) -> ChatState:
         state["needs_rewrite"] = False
         state["status"] = "needs_clarification"
         state["node_state"] = NodeState.CLARIFY_QUERY.value
-    elif action == QueryAction.REWRITE.value:
-        state["route"] = Route.REWRITE_REQUIRED.value
-        state["intent"] = Route.REWRITE_REQUIRED.value
-        state["needs_clarification"] = False
-        state["needs_rewrite"] = True
-        state["status"] = "rewrite_required"
-        state["node_state"] = NodeState.REWRITE_QUERY.value
     elif action == QueryAction.FALLBACK.value or confidence < 0.2:
         state["route"] = Route.FALLBACK.value
         state["intent"] = Route.FALLBACK.value
@@ -355,6 +467,7 @@ def router_node(state: ChatState) -> ChatState:
         state["status"] = "router_fallback"
         state["node_state"] = NodeState.FALLBACK_ANSWER.value
     else:
+        # RETRIEVE and the deprecated REWRITE both go to retrieval
         state["route"] = Route.INFO_QUERY.value
         state["intent"] = Route.INFO_QUERY.value
         state["needs_clarification"] = False
@@ -369,7 +482,13 @@ def clarify_query_node(state: ChatState) -> ChatState:
     """
     Prepare a clarification question instead of retrieving too early.
     """
-    query = (state.get("active_query") or state.get("current_query") or "").strip()
+    # 2.2 — clarify node reads contextualized_query (standalone rewrite)
+    query = (
+        state.get("contextualized_query")
+        or state.get("active_query")
+        or state.get("current_query")
+        or ""
+    ).strip()
     clarification_question = "Can you clarify which document, topic, or timeframe you mean?"
     try:
         from app.services.gemini_client import gemini_generate_content
@@ -421,7 +540,6 @@ def _classify_query_with_llm(query: str) -> RouterDecision:
 def _classify_query_fallback(query: str) -> RouterDecision:
     normalized = " ".join(query.lower().split())
     token_count = len(normalized.split())
-    rewrite_markers = ["plz", "pls", "policyy", "comapny", "polciy", "contsact", "explane", "relevent"]
     ambiguous_markers = ["help", "unclear", "not sure", "please clarify", "what do you mean", "huh", "this", "that", "it"]
     action_markers = ["create", "update", "delete", "export", "send", "approve", "generate report", "schedule", "trigger"]
 
@@ -431,7 +549,7 @@ def _classify_query_fallback(query: str) -> RouterDecision:
         return {"action": QueryAction.CLARIFY.value, "confidence": 0.6, "language": "unknown", "reason": "ambiguous_query"}
     if any(marker in normalized for marker in action_markers):
         return {"action": QueryAction.FALLBACK.value, "confidence": 0.4, "language": "unknown", "reason": "action_query_not_supported"}
-    if token_count >= 2 and any(marker in normalized for marker in rewrite_markers):
+    if token_count >= 2 and any(marker in normalized for marker in REWRITE_MARKERS):
         return {"action": QueryAction.REWRITE.value, "confidence": 0.8, "language": "unknown", "reason": "noisy_query"}
     return {"action": QueryAction.RETRIEVE.value, "confidence": 0.7, "language": "unknown", "reason": "ready_for_retrieval"}
 

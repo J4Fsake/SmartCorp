@@ -1,9 +1,14 @@
 import { Plus } from 'lucide-react';
 import { AuthUser } from '@/lib/auth-api';
+import { ThreadListItem } from '@/lib/chat-api';
 
 interface SidebarProps {
   user: AuthUser | null;
   onNewChat: () => void;
+  threads: ThreadListItem[];
+  activeThreadId: string | null;
+  isLoadingThreads: boolean;
+  onSelectThread: (threadId: string) => void;
 }
 
 function initials(name: string | undefined): string {
@@ -16,7 +21,14 @@ function initials(name: string | undefined): string {
   return (first + last).toUpperCase() || '?';
 }
 
-export default function Sidebar({ user, onNewChat }: SidebarProps) {
+export default function Sidebar({
+  user,
+  onNewChat,
+  threads,
+  activeThreadId,
+  isLoadingThreads,
+  onSelectThread,
+}: SidebarProps) {
   return (
     <aside className="w-1/5 flex flex-col p-6 bg-white border-r border-slate-500/20 z-20">
       <button
@@ -29,7 +41,33 @@ export default function Sidebar({ user, onNewChat }: SidebarProps) {
 
       <nav className="flex-1 overflow-y-auto">
         <h2 className="text-xs uppercase font-bold mb-4 tracking-wider text-slate-500">Recent Queries</h2>
-        <p className="px-3 py-2.5 text-sm text-slate-500">No conversations yet</p>
+
+        {isLoadingThreads && threads.length === 0 ? (
+          <p className="px-3 py-2.5 text-sm text-slate-500">Loading…</p>
+        ) : threads.length === 0 ? (
+          <p className="px-3 py-2.5 text-sm text-slate-500">No conversations yet</p>
+        ) : (
+          <ul className="space-y-1">
+            {threads.map((thread) => {
+              const isActive = thread.id === activeThreadId;
+              return (
+                <li key={thread.id}>
+                  <button
+                    onClick={() => onSelectThread(thread.id)}
+                    className={`w-full text-left px-3 py-2.5 rounded-lg text-sm truncate transition-colors ${
+                      isActive
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                    title={thread.title ?? 'Untitled conversation'}
+                  >
+                    {thread.title?.trim() || 'Untitled conversation'}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </nav>
 
       <div className="mt-auto pt-6 border-t flex items-center gap-3 border-slate-500/10">

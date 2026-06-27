@@ -430,6 +430,43 @@ def test_search_zero_leak_rbac_negative_drops_unauthorized_qdrant_hits(monkeypat
     assert result.resolution_reason != "no_authorized_documents"
 
 
+def test_normalize_point_extracts_document_version_id_from_citation_payload():
+    point = {
+        "id": "chunk-1",
+        "score": 0.9,
+        "payload": {
+            "content": "Policy excerpt",
+            "citation": {
+                "document_id": "doc-1",
+                "document_version_id": "doc-1-v2",
+                "page_number": 3,
+            },
+        },
+    }
+
+    normalized = RetrievalService._normalize_point(point)
+
+    assert normalized["document_id"] == "doc-1"
+    assert normalized["document_version_id"] == "doc-1-v2"
+    assert normalized["page"] == 3
+
+
+def test_normalize_point_falls_back_to_top_level_document_version_id():
+    point = {
+        "id": "chunk-2",
+        "score": 0.5,
+        "payload": {
+            "content": "Another excerpt",
+            "document_version_id": "doc-2-v1",
+            "citation": {"document_id": "doc-2", "page_number": 1},
+        },
+    }
+
+    normalized = RetrievalService._normalize_point(point)
+
+    assert normalized["document_version_id"] == "doc-2-v1"
+
+
 def test_search_returns_empty_when_user_has_no_authorized_documents(monkeypatch):
     monkeypatch.setattr(
         ChatbotContractService,
