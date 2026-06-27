@@ -226,6 +226,7 @@ class RetrievalService:
         citation = payload.get("citation", {}) or {}
         document_id = payload.get("document_id", "") or citation.get("document_id", "")
         page_number = payload.get("page", 0) or citation.get("page_number", 0)
+        document_version_id = citation.get("document_version_id") or payload.get("document_version_id") or None
         return {
             "document_id": str(document_id),
             "chunk_id": str(point.get("id", payload.get("chunk_id", ""))),
@@ -238,6 +239,7 @@ class RetrievalService:
             "effective_date": payload.get("effective_date"),
             "is_active": bool(payload.get("is_active", True)),
             "role_allowed": list(payload.get("role_allowed", []) or []),
+            "document_version_id": document_version_id,
         }
 
     @staticmethod

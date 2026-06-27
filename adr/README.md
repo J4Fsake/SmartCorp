@@ -29,6 +29,7 @@ Thư mục này lưu **quyết định kiến trúc bền vững** của SmartCo
 | 0004 | Normalized score and fallback flag contract | document-retrieval | accepted |
 | 0005 | Pluggable reranker with BGE default | document-retrieval | accepted |
 | 0006 | Backend RAG orchestration contract | rag-chat | accepted |
+| 0007 | Conversation history lifecycle (citation persistence + permission re-check) | conversation-history | accepted |
 
 ## Liên kết OpenSpec
 

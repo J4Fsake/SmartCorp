@@ -17,9 +17,26 @@
           {
             "command": "bd prime",
             "type": "command"
+          },
+          {
+            "command": "openspec list --json",
+            "type": "command"
           }
         ],
         "matcher": ""
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "Bash(bd close)",
+            "command": "bash scripts/sync-tasks-md.sh",
+            "statusMessage": "Syncing tasks.md checkbox..."
+          }
+        ]
       }
     ]
   }

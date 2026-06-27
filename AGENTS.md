@@ -79,21 +79,32 @@ When Beads epic and tasks are complete:
 
 ## Landing the Plane (Session Completion)
 
-**When ending a work session**, you MUST complete ALL steps below. Work is NOT complete until `git push` succeeds.
+**When ending a work session**, you MUST complete ALL steps below.
 
 1. **File issues** for remaining work (`bd create`)
 2. **Run quality gates** (tests, linters) if code changed
 3. **Update issue status** — `bd close`; sync `tasks.md`
-4. **Push to remote** (mandatory):
+4. **Persist code** (choose based on branch type):
+
+   **Feature branch with upstream** (has remote tracking):
    ```bash
    git pull --rebase
-   bd sync
+   bd dolt push
    git push
    git status   # must show up to date with origin
    ```
+
+   **Ephemeral branch (no upstream)** — merged to main locally:
+   ```bash
+   bd dolt pull
+   git add <files> && git commit -m "..."
+   git checkout main && git merge <branch>
+   bd dolt push
+   ```
+
 5. **Hand off** — context for next session
 
-**CRITICAL:** Work is NOT complete until `git push` succeeds.
+**CRITICAL:** Work is NOT complete until code is on main (via push or local merge).
 
 ## Issue Tracking
 

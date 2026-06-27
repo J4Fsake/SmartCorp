@@ -287,6 +287,76 @@ async function consumeStream(
   return result;
 }
 
+// --- Thread sidebar / history endpoints ---------------------------------
+
+export interface ThreadListItem {
+  id: string;
+  title: string | null;
+  updated_at: string;
+}
+
+export interface ThreadListResponse {
+  threads: ThreadListItem[];
+  total: number;
+}
+
+export interface ThreadCitation {
+  citation_no: number;
+  is_orphaned: boolean;
+  document_id?: string | null;
+  document_version_id?: string | null;
+  chunk_id?: string | null;
+  block_id?: string | null;
+  page_number?: number | null;
+  source_title?: string | null;
+  snippet?: string | null;
+}
+
+export interface ThreadMessage {
+  id: string;
+  role: string;
+  content: string;
+  is_redacted: boolean;
+  citations: ThreadCitation[];
+  created_at: string | null;
+}
+
+export interface ThreadDetailResponse {
+  id: string;
+  title: string | null;
+  created_at: string;
+  updated_at: string;
+  messages: ThreadMessage[];
+  has_more: boolean;
+  next_cursor: string | null;
+}
+
+async function getWithAuthRetry(path: string): Promise<Response> {
+  const init: RequestInit = { method: 'GET', credentials: 'include' };
+  let response = await fetch(`${API_BASE_URL}${path}`, init);
+  if (response.status === 401) {
+    await refreshSession();
+    response = await fetch(`${API_BASE_URL}${path}`, init);
+  }
+  return response;
+}
+
+export async function listThreads(limit = 20, offset = 0): Promise<ThreadListResponse> {
+  const response = await getWithAuthRetry(`/chatbot/threads?limit=${limit}&offset=${offset}`);
+  if (!response.ok) {
+    throw new AuthApiError(`Failed to load threads (${response.status}).`, response.status);
+  }
+  return (await response.json()) as ThreadListResponse;
+}
+
+export async function getThread(threadId: string): Promise<ThreadDetailResponse> {
+  const response = await getWithAuthRetry(`/chatbot/threads/${threadId}`);
+  if (!response.ok) {
+    throw new AuthApiError(`Failed to load thread (${response.status}).`, response.status);
+  }
+  return (await response.json()) as ThreadDetailResponse;
+}
+
 function readErrorMessage(payload: unknown, fallback: string): string {
   if (!payload || typeof payload !== 'object') {
     return fallback;

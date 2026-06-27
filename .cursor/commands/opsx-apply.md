@@ -61,7 +61,7 @@ Implement tasks from an OpenSpec change.
    - Entire `design.md` if ADRs cover the decision (see `adr/README.md`)
    - All spec files when only one capability is touched
 
-   Use `contextFiles` from CLI as a hint, but apply tiered reading above to save tokens.
+   Use `contextFiles` from CLI output to discover file paths. **Tiered reading rules take precedence over `contextFiles` when they conflict** — use `contextFiles` only to locate paths, not to override the read/skip decisions above.
 
 5. **Show current progress**
 

@@ -2,6 +2,8 @@
 
 Tài liệu này mô tả database theo phạm vi v1 của SmartCorp Oracle, bám sát `project_description.md` và tránh các chi tiết over-engineering.
 
+> **Lưu ý:** Tài liệu này phản ánh trạng thái sau change `add-conversation-history`. Một số phần cũ hơn có thể chưa cập nhật — ưu tiên codebase và migration Alembic làm nguồn sự thật.
+
 ## 1. Mục tiêu
 
 Database cần hỗ trợ 4 luồng chính:
@@ -98,14 +100,19 @@ Ghi chú:
 
 ### 2.5 `document_memberships`
 
-Không đưa vào v1.
+**Đã tồn tại trong codebase và được dùng trong retrieval contract.**
 
-Lý do:
-- hệ thống hiện tại đã đủ với phân quyền theo role
-- mỗi user chỉ cần gắn một `role` trong `users`
-- tránh thêm bảng nối user-document khi chưa có nhu cầu cấp quyền đặc biệt theo từng cá nhân
+Mục đích:
+- cấp quyền truy cập tài liệu ở cấp độ user cụ thể (override ngoài role)
+- `ChatbotContractService.resolve_retrieval_contract` load cả membership lẫn `document_permissions` để xác định `allowed_document_ids`
 
-Bảng này chỉ nên cân nhắc bổ sung sau nếu phát sinh use case user-specific access override.
+Trường tối thiểu:
+- `id`
+- `user_id` FK → `users.id`
+- `document_id` FK → `documents.id`
+- `created_at`
+
+Ghi chú: bảng này là tiền đề bắt buộc cho re-check quyền khi mở lại thread (D4 trong change `add-conversation-history`). Logic phân quyền phải dùng FULL contract (membership + role), không chỉ `document_permissions`.
 
 ### 2.6 `ingestion_jobs`
 
@@ -173,12 +180,16 @@ Bảng lưu một phiên hội thoại.
 Trường tối thiểu:
 - `id`
 - `user_id`
+- `title` (nullable String) — tự sinh từ câu hỏi đầu tiên, cắt ~50 ký tự. Manual edit out of scope v1.
 - `created_at`
-- `updated_at`
+- `updated_at` — set explicit khi có message mới để sidebar sort đúng
+
+Index: `threads(user_id, updated_at DESC)` cho endpoint list threads.
 
 Mục đích:
 - giữ conversation history theo `thread_id`
 - hỗ trợ follow-up questions trong cùng ngữ cảnh
+- sidebar hiển thị danh sách thread của user
 
 ### 2.11 `messages`
 
@@ -195,11 +206,36 @@ Trường tối thiểu:
 - `user`
 - `assistant`
 
-### 2.12 `message_citations` nếu cần
+### 2.12 `message_citations`
 
-Bảng nối giữa `messages` và `document_citations` chỉ nên có nếu hệ thống cần map rõ từng câu trả lời với nhiều citation.
+Bảng persist citation theo từng assistant message — thay thế việc chỉ lưu citation ở `document_citations` (bị CASCADE xóa theo document).
 
-Nếu chưa có nhu cầu truy vết ở mức này, có thể không cần bảng riêng.
+Trường:
+- `id` UUID PK
+- `message_id` UUID FK → `messages.id` ON DELETE CASCADE
+- `document_id` UUID (**giá trị thường, KHÔNG FK cascade tới `documents`**)
+- `document_version_id` String nullable — snapshot version tại thời điểm trả lời
+- `chunk_id` String
+- `block_id` String nullable — snapshot
+- `citation_no` Integer
+- `page_number` Integer nullable
+- `source_title` String nullable — snapshot
+- `snippet` Text nullable — snapshot trích đoạn nguyên văn
+- `is_orphaned` Boolean default false — đánh dấu khi document nguồn bị xóa
+- `created_at` timestamptz
+
+Index:
+- `message_citations(document_id)` — phục vụ bulk orphan-marking khi xóa document
+- `message_citations(message_id)` — phục vụ GET thread load citations per message
+
+Mục đích:
+- citation tồn tại độc lập với lifecycle document (xóa doc không mất lịch sử)
+- cho phép đánh dấu orphaned thay vì xóa
+- snapshot giữ immutable lịch sử; redact snippet khi trả API nếu orphaned
+
+Ghi chú:
+- `document_id` cố ý KHÔNG FK-cascade — nếu FK thì xóa document sẽ mất citation lịch sử
+- Citation rows ghi trong cùng transaction với assistant message, khóa theo `message_id`
 
 ## 3. Qdrant / retrieval payload
 
@@ -236,12 +272,12 @@ Các quan hệ cốt lõi:
 
 - `users` 1 - N `documents`
 - `documents` N - N `roles` qua `document_permissions`
-- `documents` N - N `users` qua `document_memberships` nếu cần
+- `documents` N - N `users` qua `document_memberships` (**đã in-use** — retrieval contract dùng để cấp quyền user-level)
 - `documents` 1 - N `ingestion_jobs`
 - `ingestion_jobs` 1 - N `ingestion_job_stages`
 - `documents` 1 - N `document_citations`
 - `threads` 1 - N `messages`
-- `messages` có thể liên kết với `document_citations` qua `message_citations` nếu sản phẩm cần
+- `messages` 1 - N `message_citations` (**bảng chính thức** — persist citation theo assistant message, document_id không FK-cascade)
 
 ## 5. Những thứ không nên làm trong v1
 
