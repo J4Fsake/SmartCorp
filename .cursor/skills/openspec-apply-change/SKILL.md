@@ -53,6 +53,7 @@ Implement tasks from an OpenSpec change.
 
    **Always read:**
    - Pending items from `tasks.md` (or only unchecked lines via grep)
+   - `openspec/changes/<name>/beads-map.md` if it exists (phase ↔ Beads ID mapping)
    - `bd ready` output and `bd show <id>` for the task you are implementing
 
    **Read when needed (not every session):**
@@ -80,7 +81,8 @@ Implement tasks from an OpenSpec change.
    **Work from Beads, not tasks.md alone:**
    - Pick the next task from `bd ready` (claim with `bd update <id> --claim` if needed)
    - Implement the code changes
-   - `bd close <id>` then sync matching checkbox in `tasks.md`: `- [ ]` → `- [x]`
+   - `bd close <id>` then sync matching checkbox in `tasks.md`: `- [ ]` → `- [x]` for all checkboxes in that phase (see `beads-map.md`)
+   - Before `bd close`: verify all non-optional checkboxes in the phase are `[x]`
    - Continue to next `bd ready` task
 
    For each pending task:

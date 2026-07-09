@@ -30,6 +30,8 @@ Thư mục này lưu **quyết định kiến trúc bền vững** của SmartCo
 | 0005 | Pluggable reranker with BGE default | document-retrieval | accepted |
 | 0006 | Backend RAG orchestration contract | rag-chat | accepted |
 | 0007 | Conversation history lifecycle (citation persistence + permission re-check) | conversation-history | accepted |
+| 0008 | Ingestion OOM prevention and worker-lost retry cap | ingestion-resilience | superseded by ADR-0009 |
+| 0009 | Ingestion resilience — physical batching, redelivery cap, deferred upsert | ingestion-resilience | accepted |
 
 ## Liên kết OpenSpec
 

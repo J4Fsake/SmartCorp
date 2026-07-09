@@ -34,7 +34,7 @@ from app.schemas.document import (
 	IngestionJobSummary,
 )
 from app.services.cloudflare_service import CloudflareR2Service
-from app.services.qdrant_service import QdrantService
+from app.services.qdrant_service import delete_document_qdrant_payload
 from app.tasks.ingestion_tasks import process_document_ingestion, sync_document_role_payload
 
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -214,15 +214,7 @@ def _enqueue_document_ingestion(document_id: uuid.UUID) -> str | None:
 
 
 def _delete_document_qdrant_payload(document_id: uuid.UUID) -> None:
-	qdrant_service = QdrantService(host=settings.QDRANT_HOST, collection=settings.QDRANT_COLLECTION)
-	result = qdrant_service.scroll(filter_query={"must": [{"key": "document_id", "match": {"value": str(document_id)}}]}, limit=1000)
-	point_ids: list[str] = []
-	if isinstance(result, dict):
-		for point in result.get("result", {}).get("points", []) or result.get("points", []) or []:
-			if isinstance(point, dict) and point.get("id") is not None:
-				point_ids.append(str(point["id"]))
-	if point_ids:
-		qdrant_service.delete_points(point_ids)
+	delete_document_qdrant_payload(str(document_id))
 
 
 def _mark_document_deleted(db: Session, document: Document, error_message: str | None = None) -> None:

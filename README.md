@@ -85,6 +85,12 @@ Workers đọc `server/.env` qua Docker (`env_file` + mount). Đặt `GEMINI_API
 docker compose --env-file .env.docker up --build
 ```
 
+Docker Compose khởi động các Celery workers và Beat scheduler:
+- `worker-heavy` — queue `ingestion_heavy` (parse/OCR ingestion)
+- `worker-light` — queue `ingestion_light`
+- `worker-maintenance` — queue `maintenance` (watchdog, GC)
+- `beat` — Celery Beat; **bắt buộc** cho stale ingestion watchdog (`reconcile_stale_ingestion_jobs`, mỗi 5 phút). Nếu `beat` không chạy, tài liệu kẹt `processing` sẽ không được reconcile tự động.
+
 4. Truy cập các endpoint sau khi container healthy:
 * Client: `http://localhost:3000`
 * API: `http://localhost:8000`
@@ -193,5 +199,26 @@ Kết quả kỳ vọng:
 ```json
 {"status":"ok"}
 ```
+
+---
+
+### 4.5. Ingestion resilience (ops)
+
+Các biến sau đặt trong `server/.env` (workers và API đều đọc qua `env_file`). Chi tiết kiến trúc: ADR-0009.
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `INGESTION_MAX_PAGES_PER_BATCH` | `5` | Số trang tối đa mỗi lần parse vật lý (`pypdf` subset → `partition_pdf`). Giảm peak RAM parse stage; hạ xuống `2`–`3` nếu scan `hi_res` vẫn OOM. |
+| `INGESTION_RETRY_MAX_ATTEMPTS` | `3` | **Worker-lost redelivery cap** — không phải Celery `autoretry_for`. Redis key `smartcope:ingestion:worker_lost:{document_id}` (TTL 24h) chỉ `INCR` khi Celery `delivery_info['redelivered']` là true. Lần giao đầu không tăng counter. Với `N=3`: lần 1 + tối đa 3 redelivery chạy heavy work; redelivery thứ 4 (counter > 3) → `failed` trước download, task ack (không loop vô hạn). **Fresh enqueue** (không redelivered): nếu counter còn > `N` (ví dụ re-upload trong TTL), fail-fast tương tự — xóa key Redis hoặc đợi TTL trước khi thử lại. Counter xóa khi `ready` hoặc catchable `failed`. |
+| `INGESTION_STALE_PROCESSING_TIMEOUT_SECONDS` | `1800` | Watchdog coi job là stale khi `documents.status=processing`, job `running`, và `(now - ingestion_jobs.updated_at)` vượt ngưỡng. |
+| `INGESTION_WATCHDOG_SCAN_BATCH_SIZE` | `100` | Số job tối đa mỗi lần quét trong `reconcile_stale_ingestion_jobs` (queue `maintenance`, Beat mỗi 5 phút). |
+
+**Head-of-line trên một worker heavy:** `worker-heavy` chạy `--concurrency=1`. Một PDF “poison” (OOM lặp) chiếm queue cho đến khi cap kích hoạt. Cận trên stall ≈ `(1 + INGESTION_RETRY_MAX_ATTEMPTS) × avg_oom_cycle` (ví dụ `N=3`, ~4 chu kỳ heavy rồi `failed`). Đây là trade-off có chủ đích thay vì loop vô hạn.
+
+**Scale-out RAM:** Mỗi replica `worker-heavy` có thể giữ một task parse/OCR đỉnh RAM. Tổng peak host ≈ `replicas × peak_per_worker`. Cân nhắc `INGESTION_DISTRIBUTED_LIMIT_ENABLED` + `INGESTION_DISTRIBUTED_MAX_CONCURRENCY` khi tăng replica; tùy chọn `mem_limit` trên service `worker-heavy` trong `docker-compose.yml` (xem comment trong file).
+
+**Known v1 gaps (không sửa bằng env):** whole-file `read()` vẫn load toàn bộ PDF bytes; defer Qdrant upsert có thể tăng peak RAM ở embed phase; batch `hi_res` vẫn có thể OOM trên scan cực nặng — cap vẫn đưa document về `failed` terminal.
+
+**Phase 2 (out of scope v1):** smart page routing (text-native vs scan), PyMuPDF streaming thay whole-file read; overlap/dedup chunk tại batch boundary; có thể đổi tên env `INGESTION_RETRY_MAX_ATTEMPTS` → `INGESTION_WORKER_LOST_MAX_DELIVERIES` cho rõ semantics.
 
 

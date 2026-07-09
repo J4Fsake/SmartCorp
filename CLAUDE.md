@@ -103,6 +103,12 @@ SmartCope is an agentic RAG system for enterprise internal Q&A with role-based d
 | `CELERY_BROKER_URL` / `CELERY_RESULT_BACKEND` | Redis |
 | `RETRIEVAL_RERANKER` | `bge` or `none` |
 | `CONFIDENCE_THRESHOLD` | Primary query threshold (default 0.55) |
+| `INGESTION_MAX_PAGES_PER_BATCH` | Physical PDF parse batch size (default 5) |
+| `INGESTION_RETRY_MAX_ATTEMPTS` | Worker-lost redelivery cap before terminal `failed` (default 3; not Celery autoretry) |
+| `INGESTION_STALE_PROCESSING_TIMEOUT_SECONDS` | Stale `processing` watchdog threshold (default 1800) |
+| `INGESTION_WATCHDOG_SCAN_BATCH_SIZE` | Jobs scanned per watchdog run (default 100) |
+
+Ingestion resilience ops (stall bound, scale-out RAM, Phase 2): see README §4.5 and ADR-0009.
 
 Copy `.env.docker.example` → `.env.docker` and `server/.env.example` → `server/.env` to start.
 

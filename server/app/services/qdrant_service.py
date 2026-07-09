@@ -436,3 +436,43 @@ class QdrantService:
             ]
         finally:
             db.close()
+
+
+def extract_point_ids_from_scroll_result(result: object) -> list[str]:
+    point_ids: list[str] = []
+    if not isinstance(result, dict):
+        return point_ids
+    points = (
+        result.get("result", {}).get("points", [])
+        or result.get("points", [])
+        or []
+    )
+    for point in points:
+        if isinstance(point, dict) and point.get("id") is not None:
+            point_ids.append(str(point["id"]))
+    return point_ids
+
+
+def delete_document_qdrant_payload(
+    document_id: str,
+    *,
+    qdrant_service: "QdrantService | None" = None,
+    scroll_limit: int = 1000,
+) -> int:
+    """Delete all Qdrant points for document_id via paginated scroll/delete."""
+    if qdrant_service is None:
+        from app.core.config import get_settings
+
+        settings = get_settings()
+        qdrant_service = QdrantService(host=settings.QDRANT_HOST, collection=settings.QDRANT_COLLECTION)
+
+    filter_query = {"must": [{"key": "document_id", "match": {"value": str(document_id)}}]}
+    deleted_total = 0
+    while True:
+        result = qdrant_service.scroll(filter_query=filter_query, limit=scroll_limit)
+        point_ids = extract_point_ids_from_scroll_result(result)
+        if not point_ids:
+            break
+        qdrant_service.delete_points(point_ids)
+        deleted_total += len(point_ids)
+    return deleted_total
