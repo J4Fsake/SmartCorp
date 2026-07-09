@@ -376,50 +376,71 @@ Here are the implementation tasks:
 
 ---
 
-Each checkbox becomes a unit of work in the apply phase. Ready to implement?
+Each checkbox becomes a unit of work tracked via Beads during apply. Say **Go!** when ready to approve.
 ```
 
-**PAUSE** - Wait for user to confirm they're ready to implement.
+**PAUSE** - Wait for user to say **Go!** (approval gate — do not implement yet).
 
 Save to `openspec/changes/<name>/tasks.md`.
 
 ---
 
-## Phase 9: Apply (Implementation)
+## Phase 9: Beads Bridge
+
+**EXPLAIN:**
+```
+## Beads Bridge
+
+OpenSpec defines WHAT (artifacts). Beads owns HOW we execute (which task is next).
+
+After you approve with "Go!", we convert tasks.md phases into a Beads epic + phased tasks.
+```
+
+**DO:** Run `/openspec-to-beads <name>` (or follow that skill):
+- Create epic + one Beads task per `##` phase in tasks.md
+- Wire dependencies between phases
+- Write `openspec/changes/<name>/beads-map.md`
+- Run `bd ready` and show what's unblocked
+
+**SHOW:** Epic ID, task table, `bd ready` output.
+
+**PAUSE** - Confirm user is ready to implement from Beads.
+
+---
+
+## Phase 10: Apply (Implementation)
 
 **EXPLAIN:**
 ```
 ## Implementation
 
-Now we implement each task, checking them off as we go. I'll announce each one and occasionally note how the specs/design informed the approach.
+We implement from `bd ready` — not by ticking tasks.md directly.
+
+For each Beads task: claim → implement all checkboxes in that phase → `bd close` → sync tasks.md.
 ```
 
-**DO:** For each task:
+**DO:** Run `/opsx:apply <name>` or follow the apply loop:
 
-1. Announce: "Working on task N: [description]"
-2. Implement the change in the codebase
-3. Reference specs/design naturally: "The spec says X, so I'm doing Y"
-4. Mark complete in tasks.md: `- [ ]` → `- [x]`
-5. Brief status: "✓ Task N complete"
+1. `bd ready` → pick next task → `bd update <id> --claim`
+2. Announce: "Working on <Beads ID>: [title]"
+3. Implement code for all checkboxes in that phase (see `beads-map.md`)
+4. `bd close <id>` then sync matching `- [ ]` → `- [x]` in tasks.md
+5. Repeat until no ready tasks remain
 
 Keep narration light—don't over-explain every line of code.
 
-After all tasks:
+After all Beads tasks closed:
 
 ```
 ## Implementation Complete
 
-All tasks done:
-- [x] Task 1
-- [x] Task 2
-- [x] ...
-
-The change is implemented! One more step—let's archive it.
+All phases done in Beads; tasks.md checkboxes synced.
+Run `/opsx:verify <name>` then archive.
 ```
 
 ---
 
-## Phase 10: Archive
+## Phase 11: Archive
 
 **EXPLAIN:**
 ```
@@ -444,12 +465,12 @@ The change is now part of your project's history. The code is in your codebase, 
 
 ---
 
-## Phase 11: Recap & Next Steps
+## Phase 12: Recap & Next Steps
 
 ```
 ## Congratulations!
 
-You just completed a full OpenSpec cycle:
+You just completed a full OpenSpec + Beads cycle:
 
 1. **Explore** - Thought through the problem
 2. **New** - Created a change container
@@ -457,8 +478,10 @@ You just completed a full OpenSpec cycle:
 4. **Specs** - Defined WHAT in detail
 5. **Design** - Decided HOW
 6. **Tasks** - Broke it into steps
-7. **Apply** - Implemented the work
-8. **Archive** - Preserved the record
+7. **Go!** - Approved the change
+8. **Beads** - Created epic + phased tasks (`/openspec-to-beads`)
+9. **Apply** - Implemented from `bd ready` (`/opsx:apply`)
+10. **Archive** - Preserved the record
 
 This same rhythm works for any size change—a small fix or a major feature.
 
@@ -466,23 +489,11 @@ This same rhythm works for any size change—a small fix or a major feature.
 
 ## Command Reference
 
-**Core workflow:**
+Read `.cursor/commands/opsx-onboard-reference.md` for the full command table when the user asks for a reference or during Phase 12 recap.
 
- | Command           | What it does                               |
- |-------------------|--------------------------------------------|
- | `/opsx:propose` | Create a change and generate all artifacts |
- | `/opsx:explore` | Think through problems before/during work  |
- | `/opsx:apply`   | Implement tasks from a change              |
- | `/opsx:archive` | Archive a completed change                 |
+**Golden path:** `/opsx:propose` → review → **Go!** → `/openspec-to-beads` → `/opsx:apply` → `/opsx:verify` → `/opsx:archive`
 
-**Additional commands:**
-
- | Command            | What it does                                             |
- |--------------------|----------------------------------------------------------|
- | `/opsx:new`      | Start a new change, step through artifacts one at a time |
- | `/opsx:continue` | Continue working on an existing change                   |
- | `/opsx:ff`       | Fast-forward: create all artifacts at once               |
- | `/opsx:verify`   | Verify implementation matches artifacts                  |
+**Additional:** `/opsx:explore`, `/opsx:new`, `/opsx:continue`, `/opsx:ff`
 
 ---
 
@@ -504,7 +515,8 @@ No problem! Your change is saved at `openspec/changes/<name>/`.
 
 To pick up where we left off later:
 - `/opsx:continue <name>` - Resume artifact creation
-- `/opsx:apply <name>` - Jump to implementation (if tasks exist)
+- After **Go!**: `/openspec-to-beads <name>` - Create Beads tasks
+- `/opsx:apply <name>` - Implement from `bd ready` (requires Beads epic)
 
 The work won't be lost. Come back whenever you're ready.
 ```
@@ -515,31 +527,7 @@ Exit gracefully without pressure.
 
 If the user says they just want to see the commands or skip the tutorial:
 
-```
-## OpenSpec Quick Reference
-
-**Core workflow:**
-
- | Command                  | What it does                               |
- |--------------------------|--------------------------------------------|
- | `/opsx:propose <name>` | Create a change and generate all artifacts |
- | `/opsx:explore`        | Think through problems (no code changes)   |
- | `/opsx:apply <name>`   | Implement tasks                            |
- | `/opsx:archive <name>` | Archive when done                          |
-
-**Additional commands:**
-
- | Command                   | What it does                        |
- |---------------------------|-------------------------------------|
- | `/opsx:new <name>`      | Start a new change, step by step    |
- | `/opsx:continue <name>` | Continue an existing change         |
- | `/opsx:ff <name>`       | Fast-forward: all artifacts at once |
- | `/opsx:verify <name>`   | Verify implementation               |
-
-Try `/opsx:propose` to start your first change.
-```
-
-Exit gracefully.
+Read `.cursor/commands/opsx-onboard-reference.md` and show the **Quick reference** section. Then exit gracefully.
 
 ---
 

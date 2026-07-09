@@ -3,6 +3,7 @@ from io import BytesIO
 from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
+from collections.abc import Callable
 from typing import List, Optional
 from uuid import uuid4
 import gc
@@ -12,6 +13,11 @@ from app.core.config import get_settings
 from app.schemas.qdrant_schema import DocumentRecord, PageRecord
 from app.services.chunking_service import ChunkingService
 from app.services.embedding_service import EmbeddingService
+from app.services.pdf_page_batch import (
+    extract_pdf_page_range,
+    get_pdf_page_count,
+    iter_pdf_page_batch_ranges,
+)
 from app.services.qdrant_service import QdrantService
 
 
@@ -229,8 +235,13 @@ class IngestionService:
         effective_date: Optional[datetime] = None,
         correlation_id: Optional[str] = None,
         document_version_id: Optional[str] = None,
+        on_progress: Callable[[str], None] | None = None,
     ):
         stage_timings: dict[str, int] = {}
+
+        def _progress(stage: str) -> None:
+            if on_progress is not None:
+                on_progress(stage)
         correlation_id = correlation_id or uuid4().hex
         document_version_id = document_version_id or document_id
 
@@ -249,33 +260,56 @@ class IngestionService:
 
         file_size_bytes, _ = self._validate_input_stream(file_stream, filename)
         file_stream.seek(0)
+        # v1: whole-file read for page count + pypdf slicing (see ADR-0009).
         pdf_bytes = file_stream.read()
 
+        page_count = get_pdf_page_count(pdf_bytes)
+        if page_count <= 0:
+            raise ValueError("ingestion_empty_content")
+        if page_count > int(self.settings.INGESTION_MAX_PAGE_COUNT):
+            raise ValueError("ingestion_page_limit_exceeded")
+
+        batch_size = max(1, int(self.settings.INGESTION_MAX_PAGES_PER_BATCH))
+        all_elements: list = []
+        extraction_counts = {"table_count": 0, "image_count": 0, "ocr_count": 0}
+        parse_started_at = perf_counter()
+
+        # Phase A — parse: complete every page batch before chunk/embed begins.
         try:
-            partition_result, stage_timings["pdf_read_ms"] = self._measure_stage(
-                "pdf_read_ms",
-                lambda: self.chunking_service.partition_document(BytesIO(pdf_bytes), filename=filename),
-            )
+            for start, end in iter_pdf_page_batch_ranges(page_count, batch_size):
+                subset_stream = extract_pdf_page_range(pdf_bytes, start, end)
+                batch_label = f"{filename}#pages-{start + 1}-{end}"
+                partition_result = self.chunking_service.partition_document(
+                    subset_stream,
+                    filename=batch_label,
+                )
+                batch_elements = (
+                    partition_result["elements"]
+                    if isinstance(partition_result, dict)
+                    else partition_result
+                )
+                self.chunking_service.offset_element_page_numbers(batch_elements, start)
+                all_elements.extend(batch_elements)
+                if isinstance(partition_result, dict):
+                    extraction_counts["table_count"] += int(partition_result.get("table_count", 0))
+                    extraction_counts["image_count"] += int(partition_result.get("image_count", 0))
+                    extraction_counts["ocr_count"] += int(partition_result.get("ocr_count", 0))
+                _progress("extract")
         except Exception as exc:
             raise ValueError("ingestion_extraction_failed") from exc
 
-        elements = partition_result["elements"] if isinstance(partition_result, dict) else partition_result
+        stage_timings["pdf_read_ms"] = int((perf_counter() - parse_started_at) * 1000)
+        elements = all_elements
 
         if not elements:
             raise ValueError("ingestion_empty_content")
 
-        page_numbers = {
-            getattr(getattr(element, "metadata", None), "page_number", None)
-            for element in elements
-        }
-        page_numbers = {int(p) for p in page_numbers if p is not None}
-        if len(page_numbers) > int(self.settings.INGESTION_MAX_PAGE_COUNT):
-            raise ValueError("ingestion_page_limit_exceeded")
-
+        # Phase B — chunk/embed/index: defer Qdrant upsert until all chunks are embedded.
         chunks, stage_timings["layout_ms"] = self._measure_stage(
             "layout_ms",
             lambda: self.chunking_service.create_chunks_by_title(elements),
         )
+        _progress("chunk")
 
         processed_chunks, stage_timings["llm_ms"] = self._measure_stage(
             "llm_ms",
@@ -284,11 +318,13 @@ class IngestionService:
                 document_id=document_id,
             ),
         )
+        _progress("chunk")
 
         all_chunks, stage_timings["chunk_ms"] = self._measure_stage(
             "chunk_ms",
             lambda: self.chunking_service.split_chunks(processed_chunks),
         )
+        _progress("chunk")
         if len(all_chunks) > int(self.settings.INGESTION_MAX_CHUNK_COUNT):
             raise ValueError("ingestion_chunk_limit_exceeded")
 
@@ -309,6 +345,7 @@ class IngestionService:
             max_chunk_count=int(self.settings.INGESTION_MAX_CHUNK_COUNT),
         )
         stage_timings["provenance_ms"] = int((perf_counter() - annotate_started_at) * 1000)
+        _progress("embed")
 
         table_chunk_count = sum(1 for chunk in annotated_chunks if str(chunk.get("type") or "").lower() == "table")
         ocr_chunk_count = sum(1 for chunk in annotated_chunks if str(chunk.get("type") or "").lower() == "ocr")
@@ -316,22 +353,21 @@ class IngestionService:
         upsert_batch_size = max(1, int(self.settings.INGESTION_UPSERT_BATCH_SIZE))
         sparse_batch_size = max(1, int(getattr(self.settings, "INGESTION_SPARSE_BATCH_SIZE", dense_batch_size)))
 
-        points_written = 0
+        all_points: list = []
         citations: list = []
         evidence: list = []
 
-        build_started_at = perf_counter()
+        embed_started_at = perf_counter()
         for batch_start in range(0, len(annotated_chunks), dense_batch_size):
             batch_chunks = annotated_chunks[batch_start:batch_start + dense_batch_size]
             texts = [chunk.get("text", "") for chunk in batch_chunks]
             dense_embeddings = self.embedding.embed_dense(texts, batch_size=dense_batch_size)
             sparse_embeddings = self.embedding.embed_sparse(texts)
-            points_batch = []
             for local_idx, chunk in enumerate(batch_chunks):
                 sparse = sparse_embeddings[local_idx] if local_idx < len(sparse_embeddings) else SimpleNamespace(indices=[], values=[])
                 sparse_indices = sparse.indices.tolist() if hasattr(sparse.indices, "tolist") else list(sparse.indices)
                 sparse_values = sparse.values.tolist() if hasattr(sparse.values, "tolist") else list(sparse.values)
-                points_batch.append(
+                all_points.append(
                     self.qdrant.build_point_from_chunk(
                         chunk,
                         document_id,
@@ -344,31 +380,40 @@ class IngestionService:
                         effective_date=effective_date_ts,
                     )
                 )
-                citation = self.qdrant.build_citation_from_chunk(
-                    chunk,
-                    document_id=document_id,
-                    document_version_id=document_version_id,
-                    upload_date=upload_date,
-                    effective_date=effective_date_ts,
+                citations.append(
+                    self.qdrant.build_citation_from_chunk(
+                        chunk,
+                        document_id=document_id,
+                        document_version_id=document_version_id,
+                        upload_date=upload_date,
+                        effective_date=effective_date_ts,
+                    )
                 )
-                evidence_item = self.qdrant.build_evidence_from_chunk(
-                    chunk,
-                    document_id=document_id,
-                    document_version_id=document_version_id,
-                    upload_date=upload_date,
-                    effective_date=effective_date_ts,
+                evidence.append(
+                    self.qdrant.build_evidence_from_chunk(
+                        chunk,
+                        document_id=document_id,
+                        document_version_id=document_version_id,
+                        upload_date=upload_date,
+                        effective_date=effective_date_ts,
+                    )
                 )
-                citations.append(citation)
-                evidence.append(evidence_item)
-            _, _ = self._measure_stage(
-                "db_write_ms",
-                lambda batch=points_batch: self.qdrant.upsert_points(batch, batch_size=upsert_batch_size),
-            )
-            points_written += len(points_batch)
-            del texts, dense_embeddings, sparse_embeddings, points_batch, batch_chunks
+            del texts, dense_embeddings, sparse_embeddings, batch_chunks
             gc.collect()
-        stage_timings["db_write_prepare_ms"] = int((perf_counter() - build_started_at) * 1000)
-        stage_timings["embedding_ms"] = stage_timings.get("embedding_ms", 0)
+            _progress("embed")
+        stage_timings["embedding_ms"] = int((perf_counter() - embed_started_at) * 1000)
+
+        points_written = 0
+        if all_points:
+            _, db_write_ms = self._measure_stage(
+                "db_write_ms",
+                lambda: self.qdrant.upsert_points(all_points, batch_size=upsert_batch_size),
+            )
+            points_written = len(all_points)
+            stage_timings["db_write_ms"] = db_write_ms
+            _progress("index")
+        del all_points
+        gc.collect()
         stage_timings["ocr_ms"] = int(max(1, ocr_chunk_count) * 12) if ocr_chunk_count else 0
         stage_timings["table_extract_ms"] = int(max(1, table_chunk_count) * 18) if table_chunk_count else 0
 
@@ -381,6 +426,7 @@ class IngestionService:
             )
         except Exception as exc:
             raise ValueError("ingestion_citation_persistence_failed") from exc
+        _progress("index")
 
         document_context = self._collect_document_context(
             filename=filename,

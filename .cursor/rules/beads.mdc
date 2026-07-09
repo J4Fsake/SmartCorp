@@ -39,4 +39,10 @@ Run `bd prime` to get complete workflow documentation in AI-optimized format (~1
 
 For detailed docs: see AGENTS.md, QUICKSTART.md, or run `bd --help`
 
+## OpenSpec bridge
+
+After user approves an OpenSpec change (**Go!**), run `/openspec-to-beads <id>` before `/opsx:apply`.
+Beads owns execution order; `tasks.md` is a mirror — sync checkboxes only after `bd close`.
+See `.cursor/rules/openspec-rules.mdc` and `AGENTS.md`.
+
 # END BEADS INTEGRATION

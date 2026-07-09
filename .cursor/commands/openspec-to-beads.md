@@ -13,30 +13,21 @@ description: Use this command after an OpenSpec change is approved (user said Go
    - `openspec/changes/<id>/tasks.md`
    - any `openspec/changes/<id>/specs/**/spec.md`
 3. Based on these files:
-   - Create a Beads epic: `bd create "Implement <feature-name>" --type epic --priority 0 --description "See openspec/changes/<id>/."`
-   - For each phase in `tasks.md` (## headings), create a child task with mapped checkbox range in description.
-   - Add dependencies: `bd dep add <child-id> <parent-id>` (infra → backend → API → tests).
-4. Run `bd ready` and summarize ready tasks.
-5. Print epic ID, task IDs, dependency graph.
+   - Create a Beads epic: `bd create --title="Implement <feature-name>" --type=epic --priority=1 --description="Epic for <id> OpenSpec. See openspec/changes/<id>/."`
+   - For each phase in `tasks.md` (`##` headings), create a child task with mapped checkbox range in description.
+   - Link child tasks to epic (parent-child dependency per `bd` conventions).
+   - Add phase dependencies: `bd dep add <child-id> <depends-on-id>` (infra → backend → API → tests).
+4. Write `openspec/changes/<id>/beads-map.md` with a table: Beads ID | Section | tasks.md range.
+5. Run `bd ready` and summarize ready tasks.
+6. Print epic ID, task IDs, dependency graph, and path to `beads-map.md`.
 
 ## Sync rule (mandatory during implementation)
 
 - **Beads = source of truth** for progress.
-- On `bd close <id>`: update matching `- [ ]` → `- [x]` in `openspec/changes/<id>/tasks.md`.
+- On `bd close <id>`: update matching `- [ ]` → `- [x]` in `openspec/changes/<id>/tasks.md` for all checkboxes in that phase (see `beads-map.md`).
 - Do not tick tasks.md without closing the corresponding Beads task (or document why tasks are 1:many).
+- Before `bd close`, verify all non-optional checkboxes in that phase are `[x]` (optional items like "4.6 (Optional)" may stay open).
 
-## Beads mapping (retrieval-pipeline reference)
+## After this command
 
-| Beads ID | Section | tasks.md |
-|----------|---------|----------|
-| SmartCope-3fx | §1 Config | 1.1–1.3 |
-| SmartCope-amz | §2 Pipeline | 2.1–2.5 |
-| SmartCope-054 | §3 Reranker | 3.1–3.4 |
-| SmartCope-0m7 | §4 Score | 4.1–4.3 |
-| SmartCope-1bb | §5 Citations | 5.1–5.2 |
-| SmartCope-ysr | §6 Retrieve API | 6.1–6.4 |
-| SmartCope-wvd | §7 RAG | 7.1–7.7 |
-| SmartCope-jaz | §8 Chat API | 8.1–8.3 |
-| SmartCope-vjy | §9 Audit | 9.1–9.3 |
-| SmartCope-z7q | §10 Eval | 10.1–10.4 (in progress) |
-| SmartCope-wdf | §11 Integration | 11.1–11.3 |
+Tell the user: run `/opsx:apply <id>` to implement from `bd ready`.

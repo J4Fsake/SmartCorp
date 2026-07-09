@@ -2,6 +2,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pypdf import PdfWriter
 from sqlalchemy.exc import InvalidRequestError
 
 from app.db.database import SessionLocal
@@ -18,9 +19,19 @@ class StubChunkingService:
         self._split_chunks = split_chunks if split_chunks is not None else []
         self._processed_chunks = processed_chunks
         self._raise_partition = raise_partition
+        self.partition_calls = 0
+
+    def offset_element_page_numbers(self, elements, offset: int) -> None:
+        if offset <= 0:
+            return
+        for element in elements:
+            metadata = getattr(element, "metadata", None)
+            if metadata is not None and getattr(metadata, "page_number", None) is not None:
+                metadata.page_number = int(metadata.page_number) + offset
 
     def partition_document(self, _file_path, filename=None):
         del filename
+        self.partition_calls += 1
         if self._raise_partition:
             raise self._raise_partition
         return {"elements": self._elements}
@@ -110,6 +121,14 @@ def role_allowed():
     return ["admin"]
 
 
+def _write_min_pdf(path: Path, page_count: int = 1) -> None:
+    writer = PdfWriter()
+    for _ in range(page_count):
+        writer.add_blank_page(width=72, height=72)
+    with path.open("wb") as handle:
+        writer.write(handle)
+
+
 def _mk_service(chunking_service):
     return IngestionService(
         chunking_service=chunking_service,
@@ -141,7 +160,7 @@ def test_ingestion_rejects_empty_file(tmp_path, role_allowed):
 
 def test_ingestion_rejects_page_limit(tmp_path, monkeypatch, role_allowed):
     file_path = tmp_path / "ok.pdf"
-    file_path.write_bytes(b"%PDF-1.4")
+    _write_min_pdf(file_path, page_count=3)
 
     elements = [SimpleNamespace(metadata=SimpleNamespace(page_number=i + 1)) for i in range(3)]
     svc = _mk_service(StubChunkingService(elements=elements))
@@ -153,7 +172,7 @@ def test_ingestion_rejects_page_limit(tmp_path, monkeypatch, role_allowed):
 
 def test_ingestion_rejects_file_size_limit(tmp_path, monkeypatch, role_allowed):
     file_path = tmp_path / "too_large.pdf"
-    file_path.write_bytes(b"%PDF-1.4")
+    _write_min_pdf(file_path)
 
     svc = _mk_service(StubChunkingService())
     monkeypatch.setattr(svc.settings, "INGESTION_MAX_FILE_SIZE_BYTES", 1)
@@ -164,7 +183,7 @@ def test_ingestion_rejects_file_size_limit(tmp_path, monkeypatch, role_allowed):
 
 def test_ingestion_rejects_empty_extraction(tmp_path, role_allowed):
     file_path = tmp_path / "ok.pdf"
-    file_path.write_bytes(b"%PDF-1.4")
+    _write_min_pdf(file_path)
 
     svc = _mk_service(StubChunkingService(elements=[]))
 
@@ -174,7 +193,7 @@ def test_ingestion_rejects_empty_extraction(tmp_path, role_allowed):
 
 def test_ingestion_rejects_extraction_failure(tmp_path, role_allowed):
     file_path = tmp_path / "ok.pdf"
-    file_path.write_bytes(b"%PDF-1.4")
+    _write_min_pdf(file_path)
 
     svc = _mk_service(StubChunkingService(raise_partition=RuntimeError("boom")))
 
@@ -184,7 +203,7 @@ def test_ingestion_rejects_extraction_failure(tmp_path, role_allowed):
 
 def test_ingestion_happy_path_produces_traceable_chunks(tmp_path, role_allowed):
     file_path = tmp_path / "ok.pdf"
-    file_path.write_bytes(b"%PDF-1.4")
+    _write_min_pdf(file_path)
 
     elements = [SimpleNamespace(metadata=SimpleNamespace(page_number=1))]
     split_chunks = [
@@ -212,7 +231,7 @@ def test_ingestion_happy_path_produces_traceable_chunks(tmp_path, role_allowed):
 
 def test_ingestion_traceability_includes_page_position_and_identity(tmp_path, role_allowed):
     file_path = tmp_path / "ok.pdf"
-    file_path.write_bytes(b"%PDF-1.4")
+    _write_min_pdf(file_path)
 
     elements = [SimpleNamespace(metadata=SimpleNamespace(page_number=2))]
     split_chunks = [
@@ -250,7 +269,7 @@ def test_ingestion_traceability_includes_page_position_and_identity(tmp_path, ro
 
 def test_ingestion_citation_and_evidence_are_emitted(tmp_path, role_allowed):
     file_path = tmp_path / "ok.pdf"
-    file_path.write_bytes(b"%PDF-1.4")
+    _write_min_pdf(file_path)
 
     elements = [SimpleNamespace(metadata=SimpleNamespace(page_number=1))]
     split_chunks = [
@@ -281,7 +300,7 @@ def test_ingestion_citation_and_evidence_are_emitted(tmp_path, role_allowed):
 
 def test_ingestion_derives_snippet_from_text_when_missing(tmp_path, role_allowed):
     file_path = tmp_path / "fallback.pdf"
-    file_path.write_bytes(b"%PDF-1.4")
+    _write_min_pdf(file_path)
 
     elements = [SimpleNamespace(metadata=SimpleNamespace(page_number=1))]
     split_chunks = [
@@ -308,7 +327,7 @@ def test_ingestion_derives_snippet_from_text_when_missing(tmp_path, role_allowed
 
 def test_ingestion_preserves_structural_markers_for_traceability(tmp_path, role_allowed):
     file_path = tmp_path / "structured.pdf"
-    file_path.write_bytes(b"%PDF-1.4")
+    _write_min_pdf(file_path)
 
     elements = [SimpleNamespace(metadata=SimpleNamespace(page_number=4))]
     structured_text = "# Heading\n- Bullet one\n```python\nprint('x')\n```\nParagraph body"
@@ -358,7 +377,7 @@ def test_ingestion_preserves_structural_markers_for_traceability(tmp_path, role_
 
 def test_ingestion_emits_embedding_ready_traceable_payload(tmp_path, role_allowed):
     file_path = tmp_path / "traceable.pdf"
-    file_path.write_bytes(b"%PDF-1.4")
+    _write_min_pdf(file_path)
 
     elements = [SimpleNamespace(metadata=SimpleNamespace(page_number=5))]
     split_chunks = [
@@ -384,6 +403,72 @@ def test_ingestion_emits_embedding_ready_traceable_payload(tmp_path, role_allowe
     assert metadata["source_type"] == "text"
     assert metadata["evidence_kind"] == "text"
     assert isinstance(metadata["snippet"], str) and len(metadata["snippet"]) > 0
+
+
+def test_ingestion_partitions_pdf_in_physical_page_batches(tmp_path, monkeypatch, role_allowed):
+    file_path = tmp_path / "multi.pdf"
+    _write_min_pdf(file_path, page_count=12)
+
+    elements = [SimpleNamespace(metadata=SimpleNamespace(page_number=1))]
+    chunking = StubChunkingService(elements=elements, split_chunks=[
+        {
+            "title": "T",
+            "text": "hello world",
+            "type": "text",
+            "page": 1,
+            "file_url": "f.pdf",
+            "parent_id": "p1",
+            "order": 0,
+            "chunk_id": "p1:0",
+            "metadata": {"original_content": {"page": 1, "source_hash": "h1", "bbox": [0, 0, 1, 1]}},
+        }
+    ])
+    svc = _mk_service(chunking)
+    monkeypatch.setattr(svc.settings, "INGESTION_MAX_PAGES_PER_BATCH", 5)
+
+    svc.ingest_pdf(str(file_path), document_id="doc-batch", role_allowed=role_allowed)
+
+    assert chunking.partition_calls == 3
+
+
+def test_ingest_pdf_on_progress_emits_stage_heartbeats(tmp_path, monkeypatch, role_allowed):
+    file_path = tmp_path / "progress.pdf"
+    _write_min_pdf(file_path, page_count=12)
+
+    elements = [SimpleNamespace(metadata=SimpleNamespace(page_number=1))]
+    chunking = StubChunkingService(
+        elements=elements,
+        split_chunks=[
+            {
+                "title": "T",
+                "text": "hello world",
+                "type": "text",
+                "page": 1,
+                "file_url": "f.pdf",
+                "parent_id": "p1",
+                "order": 0,
+                "chunk_id": "p1:0",
+                "metadata": {"original_content": {"page": 1, "source_hash": "h1", "bbox": [0, 0, 1, 1]}},
+            }
+        ],
+    )
+    svc = _mk_service(chunking)
+    monkeypatch.setattr(svc.settings, "INGESTION_MAX_PAGES_PER_BATCH", 5)
+
+    progress_stages: list[str] = []
+    svc.ingest_pdf(
+        str(file_path),
+        document_id="doc-progress",
+        role_allowed=role_allowed,
+        on_progress=progress_stages.append,
+    )
+
+    assert progress_stages.count("extract") == 3
+    assert "chunk" in progress_stages
+    assert "embed" in progress_stages
+    assert "index" in progress_stages
+    assert progress_stages.index("chunk") < progress_stages.index("embed")
+    assert progress_stages.index("embed") < progress_stages.index("index")
 
 
 def test_source_type_resolution_prefers_chunk_type_then_fallbacks():
@@ -524,7 +609,7 @@ def test_ingestion_job_stage_relationship_is_wired():
 
 def test_resolve_document_file_path_handles_local_file_uri(tmp_path):
     file_path = tmp_path / "doc.pdf"
-    file_path.write_bytes(b"%PDF-1.4")
+    _write_min_pdf(file_path)
 
     document = SimpleNamespace(id="doc-1", file_url=f"file://{file_path.as_posix()}")
 

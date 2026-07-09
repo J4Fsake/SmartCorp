@@ -16,6 +16,12 @@ celery_app.conf.update(
     broker_connection_retry_on_startup=True,
     task_routes={
         "app.tasks.ingestion_tasks.process_document_ingestion": {"queue": "ingestion_heavy"},
-        # Bạn có thể thêm các task khác ứng với worker-light hoặc maintenance ở đây
-    }
+        "app.tasks.ingestion_tasks.reconcile_stale_ingestion_jobs": {"queue": "maintenance"},
+    },
+    beat_schedule={
+        "reconcile-stale-ingestion-jobs": {
+            "task": "app.tasks.ingestion_tasks.reconcile_stale_ingestion_jobs",
+            "schedule": 300.0,
+        },
+    },
 )

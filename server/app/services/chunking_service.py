@@ -407,6 +407,18 @@ class ChunkingService:
 
         return result
 
+    def offset_element_page_numbers(self, elements, offset: int) -> None:
+        """Shift 1-based page_number metadata after physical subset extraction."""
+        if offset <= 0:
+            return
+        for element in elements:
+            metadata = getattr(element, "metadata", None)
+            if metadata is None:
+                continue
+            page_number = getattr(metadata, "page_number", None)
+            if page_number is not None:
+                metadata.page_number = int(page_number) + offset
+
     def partition_document(self, file_input, filename: str | None = None):
         return self._partition_document(file_input, filename=filename)
 

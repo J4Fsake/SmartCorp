@@ -84,6 +84,12 @@ services:
       timeout: 5s
       retries: 10
 
+  # Heavy ingestion (parse/OCR). Peak RAM scales with INGESTION_MAX_PAGES_PER_BATCH and
+  # hi_res rasterization — not eliminated by batching alone. Optional host cap (ops only;
+  # not a substitute for page batching or the worker-lost delivery cap):
+  #   mem_limit: 4g
+  # Each additional replica adds another concurrent heavy task (--concurrency=1); budget
+  # host RAM as replicas × expected peak, or enable INGESTION_DISTRIBUTED_LIMIT_ENABLED.
   worker-heavy:
     image: smartcope-backend:local
     restart: unless-stopped

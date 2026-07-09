@@ -58,7 +58,19 @@ Convert an OpenSpec change into Beads issues ready for implementation.
    - Endpoints depend on all above
    - Verification depends on endpoints
 
-6. **Show ready tasks**
+6. **Write beads-map.md**
+
+   Save `openspec/changes/<id>/beads-map.md` with:
+
+   ```markdown
+   # Beads map — <id>
+
+   | Beads ID | Section | tasks.md |
+   |----------|---------|----------|
+   | SmartCope-xxx | §1 Title | 1.1–1.2 |
+   ```
+
+7. **Show ready tasks**
 
    ```bash
    bd ready
@@ -67,13 +79,16 @@ Convert an OpenSpec change into Beads issues ready for implementation.
 ## Sync rule (mandatory during implementation)
 
 - **Beads = source of truth** for progress.
-- On `bd close <id>`: update matching `- [ ]` → `- [x]` in `openspec/changes/<id>/tasks.md`.
+- On `bd close <id>`: update matching `- [ ]` → `- [x]` in `openspec/changes/<id>/tasks.md` for all checkboxes in that phase (see `beads-map.md`).
 - Never tick tasks.md without closing the corresponding Beads task.
+- Before `bd close`, verify all non-optional checkboxes in that phase are `[x]`.
 
 ## Output
 
 Print:
 - Epic ID
 - Table: Beads ID | Section | tasks.md range
+- Path to `beads-map.md`
 - Dependency graph (text tree)
 - Output of `bd ready`
+- Reminder: run `/opsx:apply <id>` next
