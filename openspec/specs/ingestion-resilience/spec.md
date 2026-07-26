@@ -21,9 +21,9 @@ The ingestion pipeline MUST split PDFs into physical page subsets using `pypdf` 
 
 #### Scenario: Scanned PDF uses OCR per batch
 
-- **WHEN** a scanned PDF is ingested with `INGESTION_ENABLE_OCR=true`
-- **THEN** each physical page subset is parsed with the existing `hi_res`/OCR strategy
-- **AND** batching applies the same as for text PDFs
+- **WHEN** a scanned PDF is ingested with `INGESTION_ENABLE_OCR=true` and `INGESTION_ENABLE_OCR_AUTO=true`
+- **THEN** text-empty page subsets are parsed with `strategy=fast` and Image OCR enabled
+- **AND** batching groups consecutive scan pages up to the adaptive batch size cap
 
 #### Scenario: Parse-stage scope and known v1 gaps
 
@@ -166,3 +166,27 @@ The following settings MUST be honored at runtime:
 - **GIVEN** a `document_id` with more than 1000 Qdrant points
 - **WHEN** ingestion cleanup or task-start delete runs
 - **THEN** all points for that `document_id` are removed (paginated scroll until empty)
+
+### Requirement: PDF parse stage SHALL route pages by content before physical batching
+
+After loading PDF bytes and before `partition_pdf`, the pipeline MUST probe each page (PyMuPDF) and assign a route: `text_fast`, `scan_ocr`, or `table_hi_res`. Consecutive pages with identical partition parameters MUST be grouped into physical batches capped by adaptive batch size. Global kill-switches MUST override auto routing: `INGESTION_ENABLE_OCR=false` disables OCR; `INGESTION_ENABLE_TABLE_EXTRACTION=false` disables `hi_res`; `INGESTION_ENABLE_OCR_AUTO=false` with OCR enabled forces legacy always-OCR; `INGESTION_ENABLE_TABLE_EXTRACTION_AUTO=false` with table extraction enabled forces legacy always-`hi_res`.
+
+`INGESTION_OCR_TEXT_CHAR_THRESHOLD` (default 60) controls OCR routing when auto OCR is enabled. Heavy documents (`INGESTION_HEAVY_*`) or a majority of expensive routes MUST use `INGESTION_HEAVY_MAX_PAGES_PER_BATCH` (default 2). Stage timings `ocr_ms` and `table_extract_ms` MUST reflect wall-clock per route batch.
+
+#### Scenario: Text-native PDF uses fast strategy without OCR
+
+- **GIVEN** a PDF whose pages exceed `INGESTION_OCR_TEXT_CHAR_THRESHOLD` extractable text
+- **WHEN** ingestion runs with `INGESTION_ENABLE_OCR_AUTO=true` and table auto enabled
+- **THEN** `partition_pdf` is invoked with `strategy=fast` and Image OCR disabled for those pages
+- **AND** `route_plan.route_counts.text_fast` equals the page count
+
+#### Scenario: Global OCR disabled overrides scan pages
+
+- **WHEN** a scanned PDF is ingested with `INGESTION_ENABLE_OCR=false`
+- **THEN** no batch enables Image OCR
+- **AND** routes fall back to `text_fast` where `hi_res` is also disabled
+
+#### Scenario: Legacy table mode keeps always-hi_res
+
+- **WHEN** `INGESTION_ENABLE_TABLE_EXTRACTION=true` and `INGESTION_ENABLE_TABLE_EXTRACTION_AUTO=false`
+- **THEN** every page batch uses `strategy=hi_res` with `infer_table_structure=true` regardless of probe

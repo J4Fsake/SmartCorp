@@ -1,21 +1,21 @@
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from celery import shared_task
-from fastembed import SparseTextEmbedding
-from openai import OpenAI
 from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
 from app.db.database import SessionLocal
 from app.model.document import Document
 from app.model.ingestion_job import IngestionJob
+from app.model.ingestion_job_stage import IngestionJobStage
 from app.model.role import Role
 from app.services.chunking_service import ChunkingService
-from app.services.embedding_service import EmbeddingService
+from app.services.embedding_factory import build_embedding_service
 from app.services.ingestion_service import IngestionService
 from app.services.ingestion_worker_lost_counter import (
     WorkerLostCounterUnavailable,
@@ -95,10 +95,31 @@ def _touch_job_progress(db, job: IngestionJob, stage: str) -> None:
     db.commit()
 
 
+def _record_extract_stage_output(db, job: IngestionJob, payload: dict) -> None:
+    """Persist route/timing summary on ingestion_job_stages for ops debugging."""
+    stage = (
+        db.query(IngestionJobStage)
+        .filter(IngestionJobStage.job_id == job.id, IngestionJobStage.stage_name == "extract")
+        .first()
+    )
+    if stage is None:
+        stage = IngestionJobStage(
+            job_id=job.id,
+            stage_name="extract",
+            status="completed",
+            attempt=1,
+        )
+        db.add(stage)
+    stage.status = "completed"
+    stage.output_json = json.dumps(payload, default=str)
+    stage.completed_at = _utcnow()
+    stage.duration_ms = int(payload.get("stage_timings", {}).get("pdf_read_ms", 0) or 0)
+    db.add(stage)
+
+
 def _build_ingestion_service() -> IngestionService:
-    sparse_model = SparseTextEmbedding(model_name="Qdrant/bm25")
     chunking_service = ChunkingService(client=None, verbose=False)
-    embedding_service = EmbeddingService(client=None, _sparse_model=sparse_model)
+    embedding_service = build_embedding_service()
     qdrant_service = QdrantService(host=settings.QDRANT_HOST, collection=settings.QDRANT_COLLECTION)
     return IngestionService(
         chunking_service=chunking_service,
@@ -308,7 +329,7 @@ def process_document_ingestion(self, document_id: str) -> dict:
         logger.info("ingestion_stream_debug", extra={"document_id": str(document.id), "stream_present": pdf_stream is not None})
 
         try:
-            ingestion_service.ingest_pdf(
+            ingest_result = ingestion_service.ingest_pdf(
                 file_stream=pdf_stream,
                 filename=str(Path(storage_key).name),
                 document_id=str(document.id),
@@ -321,13 +342,40 @@ def process_document_ingestion(self, document_id: str) -> dict:
             # Let the shared failure handler below perform compensation and mark the job failed.
             raise
 
+        route_plan = ingest_result.get("route_plan") or {}
+        stage_timings = ingest_result.get("stage_timings") or {}
+        extract_debug = {
+            "route_plan": route_plan,
+            "stage_timings": stage_timings,
+            "correlation_id": ingest_result.get("correlation_id"),
+        }
+        logger.info(
+            "ingestion_route_summary",
+            extra={
+                "document_id": str(document.id),
+                "job_id": str(job.id),
+                "route_counts": route_plan.get("route_counts"),
+                "batch_count": route_plan.get("batch_count"),
+                "strategy_per_batch": route_plan.get("strategy_per_batch"),
+                "stage_timings": stage_timings,
+            },
+        )
+        _record_extract_stage_output(db, job, extract_debug)
+        db.commit()
+
         _set_job_status(job, JOB_STATUS_SUCCEEDED, current_stage="finalize", last_error=None)
         job.finished_at = _utcnow()
         _set_document_status(document, DOCUMENT_STATUS_READY, error_message=None)
         db.add_all([document, job])
         db.commit()
         _best_effort_delete_worker_lost_counter(str(document.id))
-        return {"document_id": str(document.id), "job_id": str(job.id), "status": job.status}
+        return {
+            "document_id": str(document.id),
+            "job_id": str(job.id),
+            "status": job.status,
+            "route_plan": route_plan,
+            "stage_timings": stage_timings,
+        }
     except Exception as exc:
         db.rollback()
         try:

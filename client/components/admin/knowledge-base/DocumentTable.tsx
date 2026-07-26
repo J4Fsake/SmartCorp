@@ -25,6 +25,7 @@ import {
   type RoleOption,
   updateDocumentPermissions,
 } from '@/lib/auth-api';
+import { subscribeDocumentsChanged, notifyDocumentsChanged } from '@/lib/documents-events';
 
 function formatFileSize(bytes?: number | null): string {
   if (!bytes || bytes <= 0) {
@@ -89,6 +90,13 @@ function statusBadgeClass(status: DocumentStatus): string {
 }
 
 const PAGE_SIZE = 20;
+const ACTIVE_INGEST_POLL_MS = 10000;
+
+function hasActiveIngestion(documents: DocumentRecord[]): boolean {
+  return documents.some(
+    (doc) => doc.status === 'pending' || doc.status === 'processing',
+  );
+}
 
 export function DocumentTable() {
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
@@ -138,8 +146,10 @@ export function DocumentTable() {
     }
   }, []);
 
-  const loadDocuments = useCallback(async () => {
-    setLoading(true);
+  const loadDocuments = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoading(true);
+    }
     setError(null);
 
     try {
@@ -162,7 +172,9 @@ export function DocumentTable() {
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Failed to load documents.');
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, [debouncedSearchTerm, page, statusFilter]);
 
@@ -185,6 +197,32 @@ export function DocumentTable() {
   useEffect(() => {
     void loadDocuments();
   }, [loadDocuments]);
+
+  useEffect(() => {
+    const unsubscribe = subscribeDocumentsChanged((detail) => {
+      if (detail?.reason === 'upload' && page !== 1) {
+        setPage(1);
+        return;
+      }
+      void loadDocuments(true);
+    });
+
+    return unsubscribe;
+  }, [loadDocuments, page]);
+
+  useEffect(() => {
+    if (!hasActiveIngestion(documents)) {
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadDocuments(true);
+      }
+    }, ACTIVE_INGEST_POLL_MS);
+
+    return () => window.clearInterval(timer);
+  }, [documents, loadDocuments]);
 
   useEffect(() => {
     const handleClickOutside = () => setOpenPopoverId(null);
@@ -231,7 +269,8 @@ export function DocumentTable() {
     setDeletingId(documentId);
     try {
       await deleteDocument(documentId);
-      await loadDocuments();
+      notifyDocumentsChanged({ reason: 'delete' });
+      await loadDocuments(true);
     } catch (deleteError) {
       setError(deleteError instanceof Error ? deleteError.message : 'Failed to delete document.');
     } finally {

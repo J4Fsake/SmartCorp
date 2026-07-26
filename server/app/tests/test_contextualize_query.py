@@ -95,7 +95,7 @@ def test_follow_up_condensed_to_standalone_query(monkeypatch):
 
     def _fake_generate(*, prompt: str, model: str = "", temperature: float = 0, system_instruction: str = ""):
         calls.append(prompt)
-        return "What is the overtime pay policy for analysts?"
+        return "Chính sách làm thêm giờ cho nhân viên là gì?"
 
     monkeypatch.setattr(flow_module, "_gemini_generate_for_contextualize", _fake_generate, raising=False)
 
@@ -108,14 +108,14 @@ def test_follow_up_condensed_to_standalone_query(monkeypatch):
         current_query="còn cái kia thì sao?",
         active_query="còn cái kia thì sao?",
         history_turns=[
-            {"role": "user", "content": "What is the leave policy?"},
-            {"role": "assistant", "content": "Employees get 12 days of annual leave."},
+            {"role": "user", "content": "Chính sách nghỉ phép là gì?"},
+            {"role": "assistant", "content": "Nhân viên được 12 ngày nghỉ phép hàng năm."},
         ],
     )
     result = contextualize_query_node(state)
 
-    assert result["contextualized_query"] == "What is the overtime pay policy for analysts?"
-    assert result["active_query"] == "What is the overtime pay policy for analysts?"
+    assert result["contextualized_query"] == "Chính sách làm thêm giờ cho nhân viên là gì?"
+    assert result["active_query"] == "Chính sách làm thêm giờ cho nhân viên là gì?"
     assert result["status"] == "query_contextualized"
 
 
@@ -261,7 +261,7 @@ def test_router_does_not_emit_rewrite_action(monkeypatch):
     import app.core.langgraph_flow as flow_module
 
     # Force LLM to return REWRITE action — router must map it to RETRIEVAL
-    def _fake_llm(query: str):
+    def _fake_llm(query: str, *, history_turns=None):
         return {"action": "rewrite", "confidence": 0.8, "language": "en", "reason": "noisy"}
 
     monkeypatch.setattr(flow_module, "_classify_query_with_llm", _fake_llm)
@@ -334,13 +334,18 @@ def test_ambiguous_follow_up_is_contextualized_not_clarified(monkeypatch):
     monkeypatch.setattr(
         gc_module,
         "gemini_generate_content",
-        lambda **_: "What is the overtime compensation policy?",
+        lambda **_: "Chính sách làm thêm giờ là gì?",
     )
     # router classifies the standalone query as RETRIEVAL
     monkeypatch.setattr(
         flow_module,
         "_classify_query_with_llm",
-        lambda _q: {"action": "retrieve", "confidence": 0.85, "language": "vi", "reason": "info_query"},
+        lambda _q, *, history_turns=None: {
+            "action": "retrieve",
+            "confidence": 0.85,
+            "language": "vi",
+            "reason": "info_query",
+        },
     )
 
     state: dict = {
@@ -355,7 +360,7 @@ def test_ambiguous_follow_up_is_contextualized_not_clarified(monkeypatch):
     }
 
     contextualized = contextualize_query_node(state)
-    assert contextualized["contextualized_query"] == "What is the overtime compensation policy?"
+    assert contextualized["contextualized_query"] == "Chính sách làm thêm giờ là gì?"
 
     routed = router_node(contextualized)
     # Must route to RETRIEVAL, NOT CLARIFY
@@ -371,9 +376,9 @@ def test_ambiguous_follow_up_is_contextualized_not_clarified(monkeypatch):
 def test_rewrite_writes_only_rewritten_query(monkeypatch):
     """2.8 — _rewrite must write only rewritten_query; original_query and
     contextualized_query must remain unchanged."""
-    import app.core.chatbot_flow as flow_module
+    import app.services.gemini_client as gc_module
     monkeypatch.setattr(
-        flow_module,
+        gc_module,
         "gemini_generate_content",
         lambda **_: "What is the annual leave entitlement under current policy?",
     )
@@ -407,8 +412,8 @@ def test_rewrite_writes_only_rewritten_query(monkeypatch):
 def test_rewrite_audit_contains_all_three_query_layers(monkeypatch):
     """2.8 — after rewrite, state contains original_query, contextualized_query,
     and rewritten_query so the audit log can record all three."""
-    import app.core.chatbot_flow as flow_module
-    monkeypatch.setattr(flow_module, "gemini_generate_content", lambda **_: "Rewritten: leave entitlement")
+    import app.services.gemini_client as gc_module
+    monkeypatch.setattr(gc_module, "gemini_generate_content", lambda **_: "Rewritten: leave entitlement")
 
     builder = ChatbotFlowBuilder(
         ChatGraphDeps(
@@ -483,3 +488,360 @@ def test_contextualize_degrade_on_timeout(monkeypatch):
 
     assert result["contextualized_query"] == "what is the comapny polciy"
     assert result["answer_metadata"].get("contextualize_degraded") is True
+
+
+# ---------------------------------------------------------------------------
+# 4.9 — bilingual contextualize + grade language + retrieval resolution
+# ---------------------------------------------------------------------------
+
+
+def test_english_follow_up_preserves_language(monkeypatch):
+    import app.services.gemini_client as gc_module
+
+    monkeypatch.setattr(
+        gc_module,
+        "gemini_generate_content",
+        lambda **_: "What is the overtime compensation policy?",
+    )
+
+    state = _base_state(
+        original_query="what about that one?",
+        current_query="what about that one?",
+        active_query="what about that one?",
+        history_turns=[
+            {"role": "user", "content": "What is the leave policy?"},
+            {"role": "assistant", "content": "Employees get 12 days of annual leave."},
+        ],
+    )
+    result = contextualize_query_node(state)
+
+    assert result["contextualized_query"] == "What is the overtime compensation policy?"
+    assert result["status"] == "query_contextualized"
+
+
+def test_vietnamese_new_thread_noise_triggers_contextualize(monkeypatch):
+    import app.services.gemini_client as gc_module
+
+    monkeypatch.setattr(
+        gc_module,
+        "gemini_generate_content",
+        lambda **_: "Chính sách nghỉ phép hiện hành là gì?",
+    )
+
+    state = _base_state(
+        original_query="chinh sach nghi phep",
+        current_query="chinh sach nghi phep",
+        active_query="chinh sach nghi phep",
+        history_turns=[],
+    )
+    result = contextualize_query_node(state)
+
+    assert result["status"] == "query_contextualized"
+    assert result["contextualized_query"] == "Chính sách nghỉ phép hiện hành là gì?"
+
+
+def test_vi_ambiguous_marker_routes_to_clarify_on_new_thread():
+    from app.core.langgraph_flow import VI_AMBIGUOUS_MARKERS, _classify_query_fallback
+
+    result = _classify_query_fallback("cai kia thi sao", history_turns=[])
+    assert result["action"] == "clarify"
+    assert "cai kia" in VI_AMBIGUOUS_MARKERS
+
+
+def test_retrieval_prefers_rewritten_query_on_grade_retry(monkeypatch):
+    import app.core.chatbot_flow as flow_module
+
+    chunk = {
+        "document_id": str(UUID(int=2)),
+        "chunk_id": "c1",
+        "content": "Leave policy text",
+        "page_number": 1,
+        "normalized_score": 0.9,
+        "rerank_score": 0.9,
+        "is_fallback": False,
+        "source_title": "HR Handbook",
+    }
+    retrieval_result = RetrievalResult(
+        contract=_make_contract(),
+        resolved_documents=[chunk],
+        version_resolution=VersionResolutionResult(
+            selected_version_key="doc:v1",
+            selected_documents=[chunk],
+            resolution_reason="latest",
+            selected_clusters=[],
+            clean_context="Leave policy text",
+            cluster_summaries=[],
+        ),
+        selected_version_cluster={},
+        selected_chunks=[chunk],
+        clean_context="Leave policy text",
+        resolution_reason="latest",
+    )
+
+    received_queries: list[str] = []
+
+    class _CapturingRetrieval:
+        def search(self, *, user: User, query: str, top_k: int = 5) -> RetrievalResult:
+            received_queries.append(query)
+            return retrieval_result
+
+    builder = ChatbotFlowBuilder(
+        ChatGraphDeps(
+            retrieval_service=_CapturingRetrieval(),
+            user_resolver=lambda _: _make_user(),
+        )
+    )
+
+    state: dict = {
+        "original_query": "leave policy",
+        "contextualized_query": "What is the leave policy?",
+        "rewritten_query": "chinh sach hien hanh",
+        "active_query": "chinh sach hien hanh",
+        "current_query": "What is the leave policy?",
+        "answer_metadata": {},
+    }
+    builder._retrieval(state)
+
+    assert received_queries == ["chinh sach hien hanh"]
+    assert state["answer_metadata"]["retrieval_query_used"] == "chinh sach hien hanh"
+
+
+def test_grade_uses_vi_threshold_with_heuristic(monkeypatch):
+    from app.core.chatbot_flow import ChatbotFlowBuilder, ChatGraphDeps
+
+    builder = ChatbotFlowBuilder(
+        ChatGraphDeps(
+            retrieval_service=_DummyRetrievalService(_empty_retrieval()),
+            user_resolver=lambda _: _make_user(),
+        )
+    )
+
+    state = {
+        "language": "unknown",
+        "contextualized_query": "chính sách nghỉ phép",
+        "selected_chunks": [
+            {
+                "document_id": "doc-1",
+                "chunk_id": "chunk-1",
+                "content": "Nội dung chính sách nghỉ phép",
+                "normalized_score": 0.40,
+                "rerank_score": 0.52,
+                "is_fallback": False,
+            }
+        ],
+        "answer_metadata": {},
+    }
+    graded = builder._grade(state)
+
+    assert graded["grade"] == "yes"
+    assert graded["answer_metadata"]["language_resolution_method"] == "heuristic"
+    assert graded["answer_metadata"]["score_source"] == "rerank_score"
+    assert graded["answer_metadata"]["threshold"] == 0.50
+
+
+def test_grade_uses_en_threshold_regression(monkeypatch):
+    from app.core.chatbot_flow import ChatbotFlowBuilder, ChatGraphDeps
+
+    builder = ChatbotFlowBuilder(
+        ChatGraphDeps(
+            retrieval_service=_DummyRetrievalService(_empty_retrieval()),
+            user_resolver=lambda _: _make_user(),
+        )
+    )
+
+    state = {
+        "language": "en",
+        "contextualized_query": "What is the leave policy?",
+        "selected_chunks": [
+            {
+                "document_id": "doc-1",
+                "chunk_id": "chunk-1",
+                "content": "Leave policy text",
+                "normalized_score": 0.40,
+                "rerank_score": 0.56,
+                "is_fallback": False,
+            }
+        ],
+        "answer_metadata": {},
+    }
+    graded = builder._grade(state)
+
+    assert graded["grade"] == "yes"
+    assert graded["answer_metadata"]["language_resolution_method"] == "router"
+    assert graded["answer_metadata"]["threshold"] == 0.55
+
+
+def test_grade_retry_n1_uses_rewritten_query_for_language_heuristic():
+    """4.9 — on retry N>1, resolve_grade_language prefers rewritten_query over contextualized_query."""
+    builder = ChatbotFlowBuilder(
+        ChatGraphDeps(
+            retrieval_service=_DummyRetrievalService(_empty_retrieval()),
+            user_resolver=lambda _: _make_user(),
+        )
+    )
+
+    state = {
+        "language": "unknown",
+        "contextualized_query": "What is the leave policy?",
+        "rewritten_query": "chinh sach hien hanh",
+        "selected_chunks": [
+            {
+                "document_id": "doc-1",
+                "chunk_id": "chunk-1",
+                "content": "Nội dung chính sách hiện hành",
+                "normalized_score": 0.40,
+                "rerank_score": 0.52,
+                "is_fallback": False,
+            }
+        ],
+        "answer_metadata": {"retrieval_query_used": "chinh sach hien hanh"},
+    }
+    graded = builder._grade(state)
+
+    assert graded["grade"] == "yes"
+    assert graded["answer_metadata"]["language_resolution_method"] == "heuristic"
+    assert graded["answer_metadata"]["threshold"] == 0.50
+    assert graded["answer_metadata"]["retrieval_query_used"] == "chinh sach hien hanh"
+
+
+def test_grade_mixed_language_uses_default_threshold():
+    builder = ChatbotFlowBuilder(
+        ChatGraphDeps(
+            retrieval_service=_DummyRetrievalService(_empty_retrieval()),
+            user_resolver=lambda _: _make_user(),
+        )
+    )
+
+    state = {
+        "language": "mixed",
+        "contextualized_query": "leave policy chính sách",
+        "selected_chunks": [
+            {
+                "document_id": "doc-1",
+                "chunk_id": "chunk-1",
+                "content": "Leave policy text",
+                "normalized_score": 0.40,
+                "rerank_score": 0.56,
+                "is_fallback": False,
+            }
+        ],
+        "answer_metadata": {},
+    }
+    graded = builder._grade(state)
+
+    assert graded["grade"] == "yes"
+    assert graded["answer_metadata"]["language_resolution_method"] == "router"
+    assert graded["answer_metadata"]["threshold"] == 0.55
+
+
+def test_grade_early_exit_preserves_retrieval_query_used():
+    builder = ChatbotFlowBuilder(
+        ChatGraphDeps(
+            retrieval_service=_DummyRetrievalService(_empty_retrieval()),
+            user_resolver=lambda _: _make_user(),
+        )
+    )
+
+    state = {
+        "selected_chunks": [],
+        "answer_metadata": {"retrieval_query_used": "chinh sach hien hanh"},
+    }
+    graded = builder._grade(state)
+
+    assert graded["answer_metadata"]["reason"] == "no_documents"
+    assert graded["answer_metadata"]["retrieval_query_used"] == "chinh sach hien hanh"
+
+
+def test_rewrite_empty_llm_output_appends_language_aware_suffix(monkeypatch):
+    import app.services.gemini_client as gc_module
+
+    monkeypatch.setattr(gc_module, "gemini_generate_content", lambda **_: "")
+
+    builder = ChatbotFlowBuilder(
+        ChatGraphDeps(
+            retrieval_service=_DummyRetrievalService(_empty_retrieval()),
+            user_resolver=lambda _: _make_user(),
+        )
+    )
+
+    state = {
+        "language": "vi",
+        "contextualized_query": "chinh sach nghi phep",
+        "current_query": "chinh sach nghi phep",
+        "retry_count": 0,
+        "answer_metadata": {},
+    }
+    result = builder._rewrite(state)
+
+    assert result["rewritten_query"] == "chinh sach nghi phep chính sách hiện hành"
+
+
+def test_rewrite_identity_llm_output_appends_language_aware_suffix(monkeypatch):
+    import app.services.gemini_client as gc_module
+
+    base_query = "What is the leave policy?"
+    monkeypatch.setattr(gc_module, "gemini_generate_content", lambda **_: base_query)
+
+    builder = ChatbotFlowBuilder(
+        ChatGraphDeps(
+            retrieval_service=_DummyRetrievalService(_empty_retrieval()),
+            user_resolver=lambda _: _make_user(),
+        )
+    )
+
+    state = {
+        "language": "en",
+        "contextualized_query": base_query,
+        "current_query": base_query,
+        "retry_count": 0,
+        "answer_metadata": {},
+    }
+    result = builder._rewrite(state)
+
+    assert result["rewritten_query"] == f"{base_query} relevant policy current version"
+
+
+def test_answer_uses_grade_resolved_language(monkeypatch):
+    import app.core.chatbot_flow as flow_module
+
+    captured_languages: list[str] = []
+
+    def _capture_prompt(*, query: str, context: str, citations: list, language: str = "unknown") -> str:
+        captured_languages.append(language)
+        return "prompt"
+
+    monkeypatch.setattr(flow_module, "gemini_generate_content", lambda **_: "Answer text")
+
+    builder = ChatbotFlowBuilder(
+        ChatGraphDeps(
+            retrieval_service=_DummyRetrievalService(_empty_retrieval()),
+            user_resolver=lambda _: _make_user(),
+        )
+    )
+    monkeypatch.setattr(builder, "_build_answer_prompt", _capture_prompt)
+
+    chunk = {
+        "document_id": "doc-1",
+        "chunk_id": "chunk-1",
+        "content": "Nội dung chính sách",
+        "page_number": 1,
+        "normalized_score": 0.9,
+        "rerank_score": 0.9,
+        "is_fallback": False,
+    }
+    state = {
+        "language": "unknown",
+        "contextualized_query": "chinh sach",
+        "selected_chunks": [chunk],
+        "answer_metadata": {"resolved_language": "vi"},
+    }
+    builder._answer(state)
+
+    assert captured_languages == ["vi"]
+
+
+def test_english_contract_query_not_routed_to_clarify():
+    from app.core.langgraph_flow import _classify_query_fallback
+
+    result = _classify_query_fallback("what is the contract terms", history_turns=[])
+    assert result["action"] == "retrieve"

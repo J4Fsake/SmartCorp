@@ -6,8 +6,19 @@ from typing import Any, Callable
 from langgraph.graph import END, START, StateGraph
 
 from app.core.config import get_settings
-from app.core.langgraph_flow import ChatState, NodeState, clarify_query_node, contextualize_query_node, router_node
-from app.prompts import CHATBOT_ANSWER_PROMPT, CHATBOT_REWRITE_PROMPT
+from app.core.langgraph_flow import (
+    ChatState,
+    NodeState,
+    clarify_query_node,
+    contextualize_query_node,
+    grade_retry_rewrite,
+    resolve_confidence_threshold,
+    resolve_grade_language,
+    resolve_grade_score,
+    resolve_retrieval_query,
+    router_node,
+)
+from app.prompts import CHATBOT_ANSWER_PROMPT
 from app.core.retrieval import RetrievalResult, RetrievalService
 from app.model.user import User
 from app.services.gemini_client import gemini_count_tokens, gemini_generate_content
@@ -95,13 +106,11 @@ class ChatbotFlowBuilder:
 
     def _retrieval(self, state: ChatState) -> ChatState:
         user = self.deps.user_resolver(state)
-        # 2.2 — retrieval reads contextualized_query (history MUST NOT enter embed/BM25)
-        query = (
-            state.get("contextualized_query")
-            or state.get("active_query")
-            or state.get("current_query", "")
-        )
-        state["current_query"] = query
+        query = resolve_retrieval_query(state)
+        state["answer_metadata"] = {
+            **(state.get("answer_metadata", {}) or {}),
+            "retrieval_query_used": query,
+        }
         result = self.deps.retrieval_service.search(user=user, query=query, top_k=5)
         state["retrieved_docs"] = result.resolved_documents
         state["selected_version_cluster"] = result.selected_version_cluster
@@ -156,6 +165,7 @@ class ChatbotFlowBuilder:
             state["grade"] = "no"
             state["status"] = "graded_no_docs"
             state["answer_metadata"] = {
+                **(state.get("answer_metadata") or {}),
                 "reason": "no_documents",
             }
             return state
@@ -165,61 +175,39 @@ class ChatbotFlowBuilder:
             state["grade"] = "no"
             state["status"] = "graded_no_context"
             state["answer_metadata"] = {
+                **(state.get("answer_metadata") or {}),
                 "reason": "no_clean_context",
             }
             return state
 
         top_doc = docs[0]
-        top_score = float(top_doc.get("normalized_score", top_doc.get("score", 0.0)) or 0.0)
-        is_fallback = bool(top_doc.get("is_fallback", False))
-        threshold = (
-            float(get_settings().CONFIDENCE_THRESHOLD_FALLBACK)
-            if is_fallback
-            else float(get_settings().CONFIDENCE_THRESHOLD)
-        )
+        top_score, _, score_source, is_fallback = resolve_grade_score(top_doc)
+        language, language_resolution_method = resolve_grade_language(state)
+        threshold = resolve_confidence_threshold(language=language, is_fallback=is_fallback)
         state["clean_context"] = context
         state["grade"] = "yes" if top_score >= threshold else "no"
         state["status"] = "graded"
-        state["answer_metadata"] = {
+        grade_metadata: dict[str, Any] = {
+            **(state.get("answer_metadata", {}) or {}),
             "reason": "sufficient_context" if state["grade"] == "yes" else "low_confidence",
             "top_score": top_score,
             "threshold": threshold,
             "is_fallback": is_fallback,
+            "score_source": score_source,
+            "resolved_language": language,
+            "language_resolution_method": language_resolution_method,
         }
+        if top_doc.get("rerank_score") is not None:
+            grade_metadata["raw_top_score"] = float(top_doc.get("rerank_score", 0.0) or 0.0)
+        if top_doc.get("normalized_score") is not None:
+            grade_metadata["normalized_top_score"] = float(top_doc.get("normalized_score", 0.0) or 0.0)
+        elif top_doc.get("score") is not None:
+            grade_metadata["normalized_top_score"] = float(top_doc.get("score", 0.0) or 0.0)
+        state["answer_metadata"] = grade_metadata
         return state
 
     def _rewrite(self, state: ChatState) -> ChatState:
-        retry_count = int(state.get("retry_count", 0)) + 1
-        state["retry_count"] = retry_count
-        if retry_count > 3:
-            state["node_state"] = NodeState.FALLBACK_ANSWER.value
-            state["status"] = "rewrite_budget_exhausted"
-            return state
-
-        # 2.2 — grade-retry rewrite reads contextualized_query and writes ONLY rewritten_query.
-        # MUST NOT overwrite current_query / active_query / original_query.
-        base_query = str(
-            state.get("contextualized_query") or state.get("current_query", "") or ""
-        ).strip()
-        rewritten_query = base_query
-        try:
-            rewritten = gemini_generate_content(
-                prompt=f"{CHATBOT_REWRITE_PROMPT}\n\nQuery: {base_query}",
-                model=get_settings().GEMINI_GENERATE_MODEL,
-                temperature=0.0,
-                system_instruction="Return only the rewritten query text.",
-            ).strip()
-            if rewritten:
-                rewritten_query = rewritten
-        except Exception:
-            rewritten_query = f"{base_query} relevant policy current version".strip()
-        state["rewritten_query"] = rewritten_query
-        # active_query drives the next retrieval pass; original_query and contextualized_query
-        # remain unchanged so audit log can record all three layers (2.8).
-        state["active_query"] = rewritten_query
-        state["status"] = "query_rewritten"
-        state["node_state"] = NodeState.RETRIEVAL.value
-        return state
+        return grade_retry_rewrite(state)
 
     def _answer(self, state: ChatState) -> ChatState:
         docs = (
@@ -265,6 +253,7 @@ class ChatbotFlowBuilder:
             )
 
         state["citations"] = citations
+        answer_language = self._resolve_answer_language(state)
         if state.get("stream"):
             # Streaming path: build the prompt now, defer token generation to the
             # SSE response so the router can stream deltas without blocking here.
@@ -272,6 +261,7 @@ class ChatbotFlowBuilder:
                 query=query,
                 context=context,
                 citations=citations,
+                language=answer_language,
             )
             state["stream_ready"] = True
             state["status"] = "success"
@@ -283,6 +273,7 @@ class ChatbotFlowBuilder:
                 query=query,
                 context=context,
                 citations=citations,
+                language=answer_language,
             )
             state["status"] = "success"
             state["partial_success"] = False
@@ -350,13 +341,22 @@ class ChatbotFlowBuilder:
             return NodeState.FALLBACK_ANSWER.value
         return NodeState.RETRIEVAL.value
 
-    def _build_answer_prompt(self, *, query: str, context: str, citations: list[dict[str, Any]]) -> str:
+    def _build_answer_prompt(
+        self,
+        *,
+        query: str,
+        context: str,
+        citations: list[dict[str, Any]],
+        language: str = "unknown",
+    ) -> str:
         citation_block = "\n".join(
             f"[{citation['citation_no']}] doc={citation['document_id']} page={citation['page_number']}"
             for citation in citations
         )
+        language_instruction = self._answer_language_instruction(language)
         return (
             f"{CHATBOT_ANSWER_PROMPT}\n\n"
+            f"{language_instruction}\n"
             f"User question: {query}\n\n"
             "You MUST cite evidence inline using [n] markers that map to the citations list.\n"
             "Return one concise answer paragraph only.\n\n"
@@ -364,8 +364,40 @@ class ChatbotFlowBuilder:
             f"Citations:\n{citation_block}"
         )
 
-    def _generate_grounded_answer(self, *, query: str, context: str, citations: list[dict[str, Any]]) -> str:
-        prompt = self._build_answer_prompt(query=query, context=context, citations=citations)
+    @staticmethod
+    def _resolve_answer_language(state: ChatState) -> str:
+        metadata = state.get("answer_metadata") or {}
+        resolved = str(metadata.get("resolved_language") or "").strip().lower()
+        if resolved in {"vi", "en", "mixed"}:
+            return resolved
+        language, _ = resolve_grade_language(state)
+        if language in {"vi", "en", "mixed"}:
+            return language
+        return str(state.get("language") or "unknown")
+
+    @staticmethod
+    def _answer_language_instruction(language: str) -> str:
+        normalized = (language or "unknown").strip().lower()
+        if normalized == "vi":
+            return "Respond in Vietnamese."
+        if normalized == "en":
+            return "Respond in English."
+        if normalized == "mixed":
+            return (
+                "Match the user's language mix in your answer, prioritizing Vietnamese "
+                "if the query is primarily Vietnamese."
+            )
+        return "Respond in the same language as the user's question when it is clear."
+
+    def _generate_grounded_answer(
+        self,
+        *,
+        query: str,
+        context: str,
+        citations: list[dict[str, Any]],
+        language: str = "unknown",
+    ) -> str:
+        prompt = self._build_answer_prompt(query=query, context=context, citations=citations, language=language)
         return gemini_generate_content(
             prompt=prompt,
             model=get_settings().GEMINI_CHAT_MODEL,

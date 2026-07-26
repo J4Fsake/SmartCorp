@@ -18,7 +18,46 @@ class DummyEmbeddingService:
         return [[0.1, 0.2, 0.3] for _ in texts]
 
     def embed_sparse(self, texts):
+        return [
+            type("Sparse", (), {"indices": [0, 1], "values": [0.5, 0.3]})()
+            for _ in texts
+        ]
+
+
+class EmptySparseEmbeddingService:
+    def embed_dense(self, texts):
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
+    def embed_sparse(self, texts):
         return [type("Sparse", (), {"indices": [], "values": []})() for _ in texts]
+
+
+class SparseEmbeddingService:
+    def embed_dense(self, texts):
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
+    def embed_sparse(self, texts):
+        return [
+            type("Sparse", (), {"indices": [0, 1, 2], "values": [0.5, 0.3, 0.2]})()
+            for _ in texts
+        ]
+
+
+class TrackingEmbeddingService:
+    def __init__(self):
+        self.dense_inputs: list[str] = []
+        self.sparse_inputs: list[str] = []
+
+    def embed_dense(self, texts):
+        self.dense_inputs.extend(texts)
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
+    def embed_sparse(self, texts):
+        self.sparse_inputs.extend(texts)
+        return [
+            type("Sparse", (), {"indices": [0, 1, 2], "values": [0.5, 0.3, 0.2]})()
+            for _ in texts
+        ]
 
 
 class DummyQdrantService:
@@ -268,6 +307,48 @@ def test_reranker_timeout_falls_back_to_original_order(monkeypatch):
     assert [item["normalized_score"] for item in result.selected_chunks] == [1.0, 0.0]
 
 
+def test_search_passes_non_empty_sparse_vectors_to_qdrant(monkeypatch):
+    monkeypatch.setattr(
+        ChatbotContractService,
+        "resolve_retrieval_contract",
+        staticmethod(lambda db, user: _make_contract()),
+    )
+    qdrant = DummyQdrantService()
+    service = RetrievalService(
+        db=object(),
+        qdrant_service=qdrant,
+        embedding_service=SparseEmbeddingService(),
+        reranker=TimeoutReranker(),
+    )
+    monkeypatch.setattr(service, "_apply_pg_batch_authorization", lambda *, documents, contract: (documents, 0))
+
+    _ = service.search(user=_make_user(), query="nghi phep", top_k=2)
+
+    assert qdrant.last_kwargs.get("sparse_indices")
+    assert qdrant.last_kwargs.get("sparse_values")
+    assert len(qdrant.last_kwargs["sparse_indices"]) > 0
+    assert len(qdrant.last_kwargs["sparse_values"]) > 0
+
+
+def test_empty_sparse_vectors_raise_embedding_error(monkeypatch):
+    monkeypatch.setattr(
+        ChatbotContractService,
+        "resolve_retrieval_contract",
+        staticmethod(lambda db, user: _make_contract()),
+    )
+    service = RetrievalService(
+        db=object(),
+        qdrant_service=DummyQdrantService(),
+        embedding_service=EmptySparseEmbeddingService(),
+        reranker=TimeoutReranker(),
+    )
+
+    with pytest.raises(RetrievalDependencyError) as exc:
+        service.search(user=_make_user(), query="nghi phep", top_k=2)
+
+    assert exc.value.code == "EMBEDDING_ERROR"
+
+
 def test_search_uses_qdrant_overfetch_limit(monkeypatch):
     monkeypatch.setattr(
         ChatbotContractService,
@@ -484,3 +565,85 @@ def test_search_returns_empty_when_user_has_no_authorized_documents(monkeypatch)
 
     assert result.selected_chunks == []
     assert result.resolution_reason == "no_authorized_documents"
+
+
+class QueryCapturingReranker:
+    def __init__(self):
+        self.last_query = ""
+
+    def rerank(self, query, candidates):
+        self.last_query = query
+        return [
+            RerankResult(chunk_id=str(item.chunk_id), relevance_score=float(item.score))
+            for item in candidates
+        ]
+
+
+def test_search_applies_asymmetric_normalization_to_embed_inputs(monkeypatch):
+    from app.helpers.text_normalize import normalize_for_dense, normalize_for_sparse
+
+    monkeypatch.setattr(
+        ChatbotContractService,
+        "resolve_retrieval_contract",
+        staticmethod(lambda db, user: _make_contract()),
+    )
+    embedding = TrackingEmbeddingService()
+    service = RetrievalService(
+        db=object(),
+        qdrant_service=DummyQdrantService(),
+        embedding_service=embedding,
+        reranker=TimeoutReranker(),
+    )
+    monkeypatch.setattr(service, "_apply_pg_batch_authorization", lambda *, documents, contract: (documents, 0))
+
+    query = "nghỉ phép"
+    _ = service.search(user=_make_user(), query=query, top_k=2)
+
+    assert embedding.dense_inputs == [normalize_for_dense(query)]
+    assert embedding.sparse_inputs == [normalize_for_sparse(query)]
+    assert embedding.dense_inputs != embedding.sparse_inputs
+
+
+def test_search_passes_dense_normalized_query_to_reranker(monkeypatch):
+    from app.helpers.text_normalize import normalize_for_dense
+
+    monkeypatch.setattr(
+        ChatbotContractService,
+        "resolve_retrieval_contract",
+        staticmethod(lambda db, user: _make_contract()),
+    )
+    reranker = QueryCapturingReranker()
+    service = RetrievalService(
+        db=object(),
+        qdrant_service=DummyQdrantService(),
+        embedding_service=DummyEmbeddingService(),
+        reranker=reranker,
+    )
+    monkeypatch.setattr(service, "_apply_pg_batch_authorization", lambda *, documents, contract: (documents, 0))
+
+    query = "nghỉ phép"
+    _ = service.search(user=_make_user(), query=query, top_k=2)
+
+    assert reranker.last_query == normalize_for_dense(query)
+
+
+def test_search_whitespace_only_query_skips_embedding(monkeypatch):
+    monkeypatch.setattr(
+        ChatbotContractService,
+        "resolve_retrieval_contract",
+        staticmethod(lambda db, user: _make_contract()),
+    )
+    embedding = TrackingEmbeddingService()
+    service = RetrievalService(
+        db=object(),
+        qdrant_service=DummyQdrantService(),
+        embedding_service=embedding,
+        reranker=TimeoutReranker(),
+    )
+
+    result = service.search(user=_make_user(), query="   \t  ", top_k=5)
+
+    assert embedding.dense_inputs == []
+    assert embedding.sparse_inputs == []
+    assert result.selected_chunks == []
+    assert result.resolution_reason == "empty_query"

@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { UploadCloud, X, ChevronDown } from 'lucide-react';
 import { listRoles, RoleOption, uploadDocuments } from '@/lib/auth-api';
+import { notifyDocumentsChanged } from '@/lib/documents-events';
 
 const ACCEPTED_EXTENSIONS = ['pdf', 'docx', 'md'];
 
@@ -204,6 +205,7 @@ export function UploadSection() {
           ? uploadResults[0]
           : `Uploaded ${uploadResults.length} files successfully.`,
       );
+      notifyDocumentsChanged({ reason: 'upload' });
       resetForm();
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Upload failed. Please try again.';

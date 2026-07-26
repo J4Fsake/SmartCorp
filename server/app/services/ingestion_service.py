@@ -12,11 +12,19 @@ import mimetypes
 from app.core.config import get_settings
 from app.schemas.qdrant_schema import DocumentRecord, PageRecord
 from app.services.chunking_service import ChunkingService
+from app.helpers.text_normalize import normalize_for_dense, normalize_for_sparse
 from app.services.embedding_service import EmbeddingService
 from app.services.pdf_page_batch import (
     extract_pdf_page_range,
     get_pdf_page_count,
-    iter_pdf_page_batch_ranges,
+)
+from app.services.pdf_page_probe import (
+    PageRoute,
+    build_route_plan,
+    group_parse_batches,
+    probe_pages,
+    resolve_parse_batch_size,
+    route_counts,
 )
 from app.services.qdrant_service import QdrantService
 
@@ -269,26 +277,56 @@ class IngestionService:
         if page_count > int(self.settings.INGESTION_MAX_PAGE_COUNT):
             raise ValueError("ingestion_page_limit_exceeded")
 
-        batch_size = max(1, int(self.settings.INGESTION_MAX_PAGES_PER_BATCH))
+        probes = probe_pages(pdf_bytes, settings=self.settings)
+        routed_pages = build_route_plan(probes, self.settings)
+        batch_size = resolve_parse_batch_size(
+            settings=self.settings,
+            page_count=page_count,
+            file_size_bytes=file_size_bytes,
+            routed_pages=routed_pages,
+        )
+        parse_batches = group_parse_batches(routed_pages, batch_size)
+        counts = route_counts(routed_pages)
+        strategy_per_batch = [batch.strategy for batch in parse_batches]
+
+        if self.verbose:
+            print(
+                "[ingestion][route] "
+                f"route_counts={counts} batch_count={len(parse_batches)} "
+                f"strategy_per_batch={strategy_per_batch} batch_size={batch_size}"
+            )
+
         all_elements: list = []
         extraction_counts = {"table_count": 0, "image_count": 0, "ocr_count": 0}
         parse_started_at = perf_counter()
+        ocr_stage_ms = 0
+        table_extract_stage_ms = 0
 
-        # Phase A — parse: complete every page batch before chunk/embed begins.
+        # Phase A — parse: complete every route batch before chunk/embed begins.
         try:
-            for start, end in iter_pdf_page_batch_ranges(page_count, batch_size):
-                subset_stream = extract_pdf_page_range(pdf_bytes, start, end)
-                batch_label = f"{filename}#pages-{start + 1}-{end}"
+            for batch_index, batch in enumerate(parse_batches, start=1):
+                subset_stream = extract_pdf_page_range(pdf_bytes, batch.start, batch.end)
+                batch_label = f"{filename}#pages-{batch.start + 1}-{batch.end}#route-{batch.route.value}"
+                batch_started_at = perf_counter()
                 partition_result = self.chunking_service.partition_document(
                     subset_stream,
                     filename=batch_label,
+                    strategy=batch.strategy,
+                    enable_ocr=batch.enable_ocr,
+                    infer_tables=batch.infer_tables,
                 )
+                batch_elapsed_ms = int((perf_counter() - batch_started_at) * 1000)
+                if batch.route == PageRoute.SCAN_OCR:
+                    ocr_stage_ms += batch_elapsed_ms
+                elif batch.route == PageRoute.TABLE_HI_RES:
+                    table_extract_stage_ms += batch_elapsed_ms
+
                 batch_elements = (
                     partition_result["elements"]
                     if isinstance(partition_result, dict)
                     else partition_result
                 )
-                self.chunking_service.offset_element_page_numbers(batch_elements, start)
+                self.chunking_service.offset_element_page_numbers(batch_elements, batch.start)
                 all_elements.extend(batch_elements)
                 if isinstance(partition_result, dict):
                     extraction_counts["table_count"] += int(partition_result.get("table_count", 0))
@@ -299,6 +337,14 @@ class IngestionService:
             raise ValueError("ingestion_extraction_failed") from exc
 
         stage_timings["pdf_read_ms"] = int((perf_counter() - parse_started_at) * 1000)
+        stage_timings["ocr_ms"] = ocr_stage_ms
+        stage_timings["table_extract_ms"] = table_extract_stage_ms
+        route_plan_summary = {
+            "route_counts": counts,
+            "batch_count": len(parse_batches),
+            "strategy_per_batch": strategy_per_batch,
+            "parse_batch_size": batch_size,
+        }
         elements = all_elements
 
         if not elements:
@@ -347,8 +393,6 @@ class IngestionService:
         stage_timings["provenance_ms"] = int((perf_counter() - annotate_started_at) * 1000)
         _progress("embed")
 
-        table_chunk_count = sum(1 for chunk in annotated_chunks if str(chunk.get("type") or "").lower() == "table")
-        ocr_chunk_count = sum(1 for chunk in annotated_chunks if str(chunk.get("type") or "").lower() == "ocr")
         dense_batch_size = max(1, int(self.settings.INGESTION_EMBED_BATCH_SIZE))
         upsert_batch_size = max(1, int(self.settings.INGESTION_UPSERT_BATCH_SIZE))
         sparse_batch_size = max(1, int(getattr(self.settings, "INGESTION_SPARSE_BATCH_SIZE", dense_batch_size)))
@@ -361,8 +405,10 @@ class IngestionService:
         for batch_start in range(0, len(annotated_chunks), dense_batch_size):
             batch_chunks = annotated_chunks[batch_start:batch_start + dense_batch_size]
             texts = [chunk.get("text", "") for chunk in batch_chunks]
-            dense_embeddings = self.embedding.embed_dense(texts, batch_size=dense_batch_size)
-            sparse_embeddings = self.embedding.embed_sparse(texts)
+            dense_inputs = [normalize_for_dense(text) for text in texts]
+            sparse_inputs = [normalize_for_sparse(text) for text in texts]
+            dense_embeddings = self.embedding.embed_dense(dense_inputs, batch_size=dense_batch_size)
+            sparse_embeddings = self.embedding.embed_sparse(sparse_inputs)
             for local_idx, chunk in enumerate(batch_chunks):
                 sparse = sparse_embeddings[local_idx] if local_idx < len(sparse_embeddings) else SimpleNamespace(indices=[], values=[])
                 sparse_indices = sparse.indices.tolist() if hasattr(sparse.indices, "tolist") else list(sparse.indices)
@@ -414,8 +460,6 @@ class IngestionService:
             _progress("index")
         del all_points
         gc.collect()
-        stage_timings["ocr_ms"] = int(max(1, ocr_chunk_count) * 12) if ocr_chunk_count else 0
-        stage_timings["table_extract_ms"] = int(max(1, table_chunk_count) * 18) if table_chunk_count else 0
 
         try:
             persistence_result = self.qdrant.replace_document_citations_and_evidence(
@@ -451,6 +495,7 @@ class IngestionService:
             "document_context": document_context,
             "stage_timings": stage_timings,
             "stage_timing_summary": self._compute_timing_summary(stage_timings),
+            "route_plan": route_plan_summary,
             "batch_config": {
                 "embed_batch_size": dense_batch_size,
                 "upsert_batch_size": upsert_batch_size,

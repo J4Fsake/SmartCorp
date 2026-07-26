@@ -67,9 +67,11 @@ cp .env.docker.example .env.docker
 * `JWT_REFRESH_SECRET`
 * `GEMINI_API_KEY` (ingestion summaries + embeddings; hỗ trợ key `AIza...` hoặc `AQ....`)
 * Dense embeddings dùng `gemini-embedding-2` (768 dims, cấu hình trong `server/.env` qua `GEMINI_EMBEDDING_*`). Sau khi đổi model, cần **re-ingest** tài liệu và có thể recreate Qdrant collection.
+* Free-tier Gemini: embedding tự retry khi gặp RPM 429 và pacing giữa batch qua `GEMINI_EMBEDDING_MIN_INTERVAL_SECONDS` (mặc định `0.7`).
+* Sau khi deploy **Vietnamese text normalization** (ADR-0011), cần **re-ingest toàn bộ document `status=ready`** để sparse/dense vectors đồng bộ với query path mới. Đặt `NORMALIZATION_DEPLOYED_AT` (ISO-8601 UTC, ví dụ `2026-07-12T10:00:00Z`) trong `server/.env` lúc deploy; API log `reingest_pending_count`, `reingest_total_ready_count`, và `reingest_completion_pct` lúc startup.
 * `OPENAI_API_KEY` (nếu dùng tính năng LLM)
 * Retrieval/RAG defaults:
-  * `RETRIEVAL_RERANKER=bge` (`none` để rollback nhanh, bỏ qua reranker)
+  * `RETRIEVAL_RERANKER=none` (mặc định Docker nhẹ; dùng `bge` khi bật profile `rerank` — xem bước 3)
   * `OVERFETCH_MULTIPLIER=3`
   * `RERANK_K=30`
   * `MAX_CONTEXT_TOKENS=30000`
@@ -80,16 +82,36 @@ cp .env.docker.example .env.docker
 
 Workers đọc `server/.env` qua Docker (`env_file` + mount). Đặt `GEMINI_API_KEY` trong `server/.env` là đủ cho ingestion.
 
-3. Khởi động toàn bộ services:
+3. Khởi động stack (mặc định — không reranker, nhẹ hơn):
+
 ```bash
 docker compose --env-file .env.docker up --build
 ```
 
+Lệnh trên khởi động redis, qdrant, server, workers, beat, client. **Không** khởi động reranker BGE (~3 GB RAM). Ingestion/OCR vẫn chạy qua `worker-heavy`.
+
+Để build lại chỉ service đã đổi (nhanh hơn `--build` cả stack):
+
+```bash
+docker compose build server
+docker compose build client
+```
+
+Full RAG với BGE reranker (tuỳ chọn):
+
+```bash
+# Trong .env.docker hoặc server/.env: RETRIEVAL_RERANKER=bge
+docker compose --env-file .env.docker --profile rerank up --build
+```
+
+**Lưu ý:** Nếu `RETRIEVAL_RERANKER=bge` mà không bật `--profile rerank`, request retrieve/chat sẽ lỗi (BGE client raise, không auto-fallback). Giữ `RETRIEVAL_RERANKER=none` khi chạy stack mặc định.
+
 Docker Compose khởi động các Celery workers và Beat scheduler:
 - `worker-heavy` — queue `ingestion_heavy` (parse/OCR ingestion)
-- `worker-light` — queue `ingestion_light`
 - `worker-maintenance` — queue `maintenance` (watchdog, GC)
 - `beat` — Celery Beat; **bắt buộc** cho stale ingestion watchdog (`reconcile_stale_ingestion_jobs`, mỗi 5 phút). Nếu `beat` không chạy, tài liệu kẹt `processing` sẽ không được reconcile tự động.
+
+**Docker dev note:** Service `server` trong Compose **không** dùng `uvicorn --reload` (tránh OOM từ watchfiles khi cold-load BM25 sparse model). Hot reload khi dev native: `uvicorn app.main:app --reload` ngoài Docker. API pre-warm sparse model lúc startup; `GET /healthz` trả `sparse_model_ready: true` khi model sẵn sàng (503 nếu warm thất bại).
 
 4. Truy cập các endpoint sau khi container healthy:
 * Client: `http://localhost:3000`
@@ -105,6 +127,11 @@ docker compose down
 OCR profile (tuỳ chọn):
 ```bash
 docker compose --env-file .env.docker --profile ocr run --rm tesseract --version
+```
+
+Reranker profile (tuỳ chọn — kết hợp với `RETRIEVAL_RERANKER=bge`):
+```bash
+docker compose --env-file .env.docker --profile rerank up --build
 ```
 
 ---
@@ -208,7 +235,15 @@ Các biến sau đặt trong `server/.env` (workers và API đều đọc qua `e
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
+| `INGESTION_OCR_LANGUAGES` | `vie,eng` | Mã ngôn ngữ Tesseract/Unstructured truyền vào `partition_pdf(languages=...)`. Mặc định song ngữ VI+EN; image Docker đã cài `tesseract-ocr-vie` + `tesseract-ocr-eng`. Đổi (ví dụ `eng`) nếu corpus chỉ tiếng Anh. Document đã OCR bằng default EN cũ cần **re-ingest** sau khi đổi. |
 | `INGESTION_MAX_PAGES_PER_BATCH` | `5` | Số trang tối đa mỗi lần parse vật lý (`pypdf` subset → `partition_pdf`). Giảm peak RAM parse stage; hạ xuống `2`–`3` nếu scan `hi_res` vẫn OOM. |
+| `INGESTION_HEAVY_MAX_PAGES_PER_BATCH` | `2` | Batch size khi document “nặng” (`INGESTION_HEAVY_*`) hoặc đa số trang cần OCR/`hi_res` (ADR-0013). |
+| `INGESTION_ENABLE_OCR_AUTO` | `true` | Khi `true` + OCR bật → OCR theo probe từng trang; `false` → legacy luôn OCR mọi trang. |
+| `INGESTION_ENABLE_TABLE_EXTRACTION_AUTO` | `true` | Khi `true` + trích bảng bật → `hi_res` theo heuristic từng trang; `false` → legacy luôn `hi_res`. |
+| `INGESTION_OCR_TEXT_CHAR_THRESHOLD` | `60` | Dưới ngưỡng ký tự/trang (sau strip) → route `scan_ocr` (khi auto OCR bật). |
+| `INGESTION_TABLE_LINE_THRESHOLD` | `8` | Số đường vẽ PyMuPDF tối thiểu để coi trang “table-like” (khi auto table bật). |
+| `INGESTION_HEAVY_FILE_SIZE_BYTES_THRESHOLD` | `15728640` (~15MB) | Cùng `INGESTION_HEAVY_PAGE_COUNT_THRESHOLD` kích hoạt batch nhỏ hơn. |
+| `INGESTION_HEAVY_PAGE_COUNT_THRESHOLD` | `40` | Xem `INGESTION_HEAVY_MAX_PAGES_PER_BATCH`. |
 | `INGESTION_RETRY_MAX_ATTEMPTS` | `3` | **Worker-lost redelivery cap** — không phải Celery `autoretry_for`. Redis key `smartcope:ingestion:worker_lost:{document_id}` (TTL 24h) chỉ `INCR` khi Celery `delivery_info['redelivered']` là true. Lần giao đầu không tăng counter. Với `N=3`: lần 1 + tối đa 3 redelivery chạy heavy work; redelivery thứ 4 (counter > 3) → `failed` trước download, task ack (không loop vô hạn). **Fresh enqueue** (không redelivered): nếu counter còn > `N` (ví dụ re-upload trong TTL), fail-fast tương tự — xóa key Redis hoặc đợi TTL trước khi thử lại. Counter xóa khi `ready` hoặc catchable `failed`. |
 | `INGESTION_STALE_PROCESSING_TIMEOUT_SECONDS` | `1800` | Watchdog coi job là stale khi `documents.status=processing`, job `running`, và `(now - ingestion_jobs.updated_at)` vượt ngưỡng. |
 | `INGESTION_WATCHDOG_SCAN_BATCH_SIZE` | `100` | Số job tối đa mỗi lần quét trong `reconcile_stale_ingestion_jobs` (queue `maintenance`, Beat mỗi 5 phút). |
@@ -219,6 +254,39 @@ Các biến sau đặt trong `server/.env` (workers và API đều đọc qua `e
 
 **Known v1 gaps (không sửa bằng env):** whole-file `read()` vẫn load toàn bộ PDF bytes; defer Qdrant upsert có thể tăng peak RAM ở embed phase; batch `hi_res` vẫn có thể OOM trên scan cực nặng — cap vẫn đưa document về `failed` terminal.
 
-**Phase 2 (out of scope v1):** smart page routing (text-native vs scan), PyMuPDF streaming thay whole-file read; overlap/dedup chunk tại batch boundary; có thể đổi tên env `INGESTION_RETRY_MAX_ATTEMPTS` → `INGESTION_WORKER_LOST_MAX_DELIVERIES` cho rõ semantics.
+**Smart page routing (ADR-0013, shipped):** PyMuPDF probe → per-page `text_fast` / `scan_ocr` / `table_hi_res`; gom batch liên tiếp cùng route. Text-native corpus giảm latency mạnh; mixed PDF chỉ trả OCR/`hi_res` trên trang cần. Log/payload `route_plan` gồm `route_counts`, `batch_count`, `strategy_per_batch`.
+
+**Follow-up (out of scope):** PyMuPDF streaming thay whole-file read; overlap/dedup chunk tại batch boundary; có thể đổi tên env `INGESTION_RETRY_MAX_ATTEMPTS` → `INGESTION_WORKER_LOST_MAX_DELIVERIES` cho rõ semantics.
+
+---
+
+### 4.6. Vietnamese normalization re-ingest runbook (ADR-0011)
+
+Sau khi deploy asymmetric text normalization (`normalize_for_dense` / `normalize_for_sparse`), corpus cũ vẫn searchable qua dense leg nhưng **sparse recall cho query không dấu sẽ lệch** cho đến khi re-ingest xong.
+
+1. Deploy code + verify `GET /healthz` trả `sparse_embedding_model` khớp giữa API và Celery worker, và `sparse_model_ready: true`.
+2. Set `NORMALIZATION_DEPLOYED_AT=<deploy-timestamp-utc>` trong `server/.env` (ví dụ `2026-07-12T10:00:00Z`).
+3. Kiểm tra log startup: `reingest_pending_count`, `reingest_total_ready_count`, `reingest_completion_pct`.
+4. Dry-run (không enqueue):
+```bash
+cd server
+source smartcope/Scripts/activate   # Windows
+python scripts/reingest_ready_documents.py --dry-run
+```
+5. Enqueue re-ingest (xóa Qdrant payload trước, rồi queue `process_document_ingestion` cho từng document `ready`):
+```bash
+python scripts/reingest_ready_documents.py --enqueue
+```
+6. Monitor queue `ingestion_heavy` cho đến khi tất cả job `succeeded`; `reingest_completion_pct` tiến về `100.0` khi mọi document `ready` có `ingestion_jobs.finished_at >= NORMALIZATION_DEPLOYED_AT`.
+7. Chạy golden recall harness:
+```bash
+python -m pytest app/tests/test_golden_recall.py -q
+```
+8. (Tuỳ chọn) Live recall trên corpus thật sau re-ingest:
+```bash
+GOLDEN_RECALL_LIVE_INTEGRATION=1 python -m pytest app/tests/test_golden_recall.py::test_golden_recall_live_integration_placeholder -q
+```
+
+Lưu ý: `process_document_ingestion` **không** xóa Qdrant khi `documents.status=ready` (guard chống re-enqueue nhầm). Script `--enqueue` xóa payload trước khi enqueue để tránh duplicate vectors.
 
 

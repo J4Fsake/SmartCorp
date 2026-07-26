@@ -10,6 +10,7 @@ from sqlalchemy import and_, or_
 
 from app.core.chatbot_contract import ChatbotContractService, RetrievalContract
 from app.core.config import get_settings
+from app.helpers.text_normalize import normalize_for_dense, normalize_for_sparse
 from app.model.document import Document
 from app.model.document_permission import DocumentPermission
 from app.core.version_resolution import VersionResolutionResult, VersionResolver
@@ -89,9 +90,40 @@ class RetrievalService:
 
         top_k = max(1, int(top_k))
 
+        if not query.strip():
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            self._log_retrieval_audit(
+                user=user,
+                query=query,
+                selected_chunks=[],
+                pg_deny_count=0,
+                status="no_authorized_matches",
+                latency_ms=latency_ms,
+            )
+            empty_resolution = VersionResolutionResult(
+                selected_version_key="",
+                selected_documents=[],
+                resolution_reason="empty_query",
+                selected_clusters=[],
+                clean_context="",
+                cluster_summaries=[],
+            )
+            return RetrievalResult(
+                contract=contract,
+                version_resolution=empty_resolution,
+                resolved_documents=[],
+                selected_version_cluster={},
+                selected_chunks=[],
+                clean_context="",
+                resolution_reason="empty_query",
+            )
+
+        dense_input = normalize_for_dense(query)
+        sparse_input = normalize_for_sparse(query)
+
         try:
-            dense_vector = self.embedding_service.embed_dense([query])[0]
-            sparse_vector = list(self.embedding_service.embed_sparse([query]))[0]
+            dense_vector = self.embedding_service.embed_dense([dense_input])[0]
+            sparse_vector = list(self.embedding_service.embed_sparse([sparse_input]))[0]
         except Exception as exc:
             latency_ms = int((time.perf_counter() - start) * 1000)
             self._log_retrieval_audit(
@@ -108,6 +140,20 @@ class RetrievalService:
             ) from exc
         sparse_indices = self._to_plain_list(getattr(sparse_vector, "indices", []))
         sparse_values = self._to_plain_list(getattr(sparse_vector, "values", []))
+        if query.strip() and (not sparse_indices or not sparse_values):
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            self._log_retrieval_audit(
+                user=user,
+                query=query,
+                selected_chunks=[],
+                pg_deny_count=0,
+                status="embedding_error",
+                latency_ms=latency_ms,
+            )
+            raise RetrievalDependencyError(
+                code="EMBEDDING_ERROR",
+                message="Failed to generate query embeddings for retrieval.",
+            )
 
         role_allowed = self._resolve_user_roles(user)
         overfetch_multiplier = max(1, int(self.settings.OVERFETCH_MULTIPLIER or 1))
@@ -146,7 +192,7 @@ class RetrievalService:
         pg_auth_count = len(documents)
         documents = VersionResolver.deduplicate_documents(documents)
         dedup_count = len(documents)
-        documents = self._rerank_documents(query=query, documents=documents)
+        documents = self._rerank_documents(query=dense_input, documents=documents)
         version_resolution = VersionResolver.resolve_latest_documents(documents)
 
         selected_documents = self._sort_selected_chunks(version_resolution.selected_documents)[:top_k]

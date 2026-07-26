@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import Iterator, Sequence
 
@@ -50,13 +51,61 @@ class GeminiQuotaError(GeminiError):
 _NON_RETRYABLE_429_MARKERS = (
     "credits are depleted",
     "prepayment credits",
-    "billing",
 )
+
+# Transient RPM / free-tier rate limits — retry after server-provided delay.
+_TRANSIENT_429_MARKERS = (
+    "retryinfo",
+    "retrydelay",
+    "perminute",
+    "free_tier",
+    "please retry in",
+    "rate-limit",
+    "rate limit",
+    "rate_limit",
+)
+
+_RETRY_IN_MESSAGE = re.compile(r"please retry in ([\d.]+)s", re.IGNORECASE)
+
+
+def _is_transient_rate_limit_body(body: str) -> bool:
+    lowered = body.lower()
+    return any(marker in lowered for marker in _TRANSIENT_429_MARKERS)
 
 
 def _is_depleted_quota_body(body: str) -> bool:
     lowered = body.lower()
+    if _is_transient_rate_limit_body(body):
+        return False
     return any(marker in lowered for marker in _NON_RETRYABLE_429_MARKERS)
+
+
+def _retry_delay_from_body(body: str) -> float | None:
+    """Parse RetryInfo.retryDelay or 'Please retry in Xs' from a Gemini error body."""
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        data = None
+
+    if isinstance(data, dict):
+        error = data.get("error")
+        if isinstance(error, dict):
+            details = error.get("details", [])
+            for item in details:
+                if isinstance(item, dict) and "retryDelay" in item:
+                    delay_str = str(item["retryDelay"]).rstrip("s")
+                    try:
+                        return float(delay_str)
+                    except (TypeError, ValueError):
+                        pass
+
+    match = _RETRY_IN_MESSAGE.search(body)
+    if match:
+        try:
+            return float(match.group(1))
+        except (TypeError, ValueError):
+            pass
+    return None
 
 
 def _embedding_retry_settings() -> tuple[int, float, float]:
@@ -133,6 +182,23 @@ def _retry_after_seconds(response: requests.Response) -> float | None:
         return None
 
 
+def _embedding_retry_delay(
+    response: requests.Response,
+    body: str,
+    attempt: int,
+    base_seconds: float,
+    max_seconds: float,
+) -> float:
+    """Pick retry delay: Retry-After header, then body RetryInfo, then exponential backoff."""
+    header_delay = _retry_after_seconds(response)
+    if header_delay is not None:
+        return header_delay
+    body_delay = _retry_delay_from_body(body)
+    if body_delay is not None:
+        return body_delay
+    return _retry_delay_seconds(attempt, base_seconds, max_seconds)
+
+
 def gemini_batch_embed_texts(texts: Sequence[str], *, timeout: int = 60) -> list[list[float]]:
     """
     Embed a sequence of texts using batchEmbedContents (one vector per request item).
@@ -192,7 +258,9 @@ def gemini_batch_embed_texts(texts: Sequence[str], *, timeout: int = 60) -> list
         if not retryable or attempt >= max_retries:
             raise last_error
 
-        delay = _retry_after_seconds(response) or _retry_delay_seconds(attempt, base_seconds, max_seconds)
+        delay = _embedding_retry_delay(
+            response, body, attempt, base_seconds, max_seconds
+        )
         logger.warning(
             "Gemini embedding transient failure status=%d (attempt %d/%d), retrying in %.1fs",
             response.status_code, attempt + 1, max_retries + 1, delay,
@@ -261,6 +329,37 @@ def gemini_generate_content(
         raise GeminiError(f"Gemini returned unexpected response structure: {data}") from exc
 
 
+def _iter_gemini_sse_text_deltas(response: requests.Response) -> Iterator[str]:
+    """
+    Parse Gemini streamGenerateContent SSE lines.
+
+    Gemini returns ``text/event-stream`` without a charset; ``requests`` then
+    defaults to ISO-8859-1 for ``decode_unicode=True``, which mojibakes UTF-8
+    Vietnamese output. Decode raw line bytes as UTF-8 explicitly.
+    """
+    for raw_line in response.iter_lines():
+        if not raw_line:
+            continue
+        line = raw_line.decode("utf-8")
+        if not line.startswith("data:"):
+            continue
+        data_str = line[len("data:") :].strip()
+        if not data_str or data_str == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        try:
+            parts = chunk["candidates"][0]["content"]["parts"]
+        except (KeyError, IndexError, TypeError):
+            continue
+        for part in parts:
+            text = part.get("text")
+            if text:
+                yield text
+
+
 def gemini_stream_generate_content(
     *,
     prompt: str,
@@ -292,27 +391,18 @@ def gemini_stream_generate_content(
 
     with requests.post(url, json=payload, headers=headers, timeout=timeout, stream=True) as response:
         if response.status_code != 200:
+            body = response.text
+            if response.status_code == 429 or (
+                response.status_code == 403 and _is_depleted_quota_body(body)
+            ):
+                raise GeminiQuotaError(
+                    f"Gemini streamGenerateContent failed (quota/rate-limit): "
+                    f"status={response.status_code}, body={body}"
+                )
             raise GeminiError(
-                f"Gemini streamGenerateContent failed: status={response.status_code}, body={response.text}"
+                f"Gemini streamGenerateContent failed: status={response.status_code}, body={body}"
             )
-        for raw_line in response.iter_lines(decode_unicode=True):
-            if not raw_line or not raw_line.startswith("data:"):
-                continue
-            data_str = raw_line[len("data:"):].strip()
-            if not data_str or data_str == "[DONE]":
-                continue
-            try:
-                chunk = json.loads(data_str)
-            except json.JSONDecodeError:
-                continue
-            try:
-                parts = chunk["candidates"][0]["content"]["parts"]
-            except (KeyError, IndexError, TypeError):
-                continue
-            for part in parts:
-                text = part.get("text")
-                if text:
-                    yield text
+        yield from _iter_gemini_sse_text_deltas(response)
 
 
 def gemini_count_tokens(*, text: str, model: str | None = None) -> int:

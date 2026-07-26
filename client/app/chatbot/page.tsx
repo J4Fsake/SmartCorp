@@ -113,10 +113,21 @@ export default function ChatbotPage() {
           text,
           { threadId: threadId ?? undefined, stream: true },
           {
+            onPhase: (phase) => {
+              patchAssistant({ streamPhase: phase });
+            },
+            onMetadata: ({ thread_id, citations }) => {
+              if (thread_id) {
+                setThreadId(thread_id);
+              }
+              patchAssistant({ citations });
+            },
             onToken: (delta) => {
               setMessages((prev) =>
                 prev.map((m) =>
-                  m.id === assistantId ? { ...m, content: m.content + delta } : m,
+                  m.id === assistantId
+                    ? { ...m, content: m.content + delta, streamPhase: null }
+                    : m,
                 ),
               );
             },
@@ -138,7 +149,9 @@ export default function ChatbotPage() {
           abstainReason: result.abstain_reason,
           citations: result.citations,
           isStreaming: false,
+          streamPhase: null,
           error: result.status === 'error',
+          errorCode: result.error?.code ?? null,
           retryText: text,
         });
 
@@ -150,6 +163,7 @@ export default function ChatbotPage() {
           status: 'error',
           isStreaming: false,
           error: true,
+          errorCode: 'NETWORK_INTERRUPTED',
           retryText: text,
         });
       } finally {
@@ -170,6 +184,7 @@ export default function ChatbotPage() {
         role: 'ai',
         content: '',
         isStreaming: true,
+        streamPhase: 'contextualize',
       };
       setMessages((prev) => [...prev, userMsg, assistantMsg]);
       void runAsk(text, assistantId);
@@ -183,7 +198,14 @@ export default function ChatbotPage() {
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantId
-            ? { ...m, content: '', status: undefined, error: false, isStreaming: true }
+            ? {
+                ...m,
+                content: '',
+                status: undefined,
+                error: false,
+                isStreaming: true,
+                streamPhase: 'contextualize',
+              }
             : m,
         ),
       );

@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { FolderOpen, AlignLeft, ShieldCheck, LucideIcon } from 'lucide-react';
 
 import { getDocumentStats, type DocumentStatsResponse } from '@/lib/auth-api';
+import { subscribeDocumentsChanged } from '@/lib/documents-events';
 
 type StatItem = {
   id: string;
@@ -36,8 +37,13 @@ export function StatsOverview() {
     }
 
     void loadStats();
+    const unsubscribe = subscribeDocumentsChanged(() => {
+      void loadStats();
+    });
+
     return () => {
       mounted = false;
+      unsubscribe();
     };
   }, []);
 

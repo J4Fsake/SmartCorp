@@ -36,7 +36,7 @@ class BatchAwareStubChunkingService:
             if metadata is not None and getattr(metadata, "page_number", None) is not None:
                 metadata.page_number = int(metadata.page_number) + offset
 
-    def partition_document(self, _file_stream, filename=None):
+    def partition_document(self, _file_stream, filename=None, **_kwargs):
         self.partition_calls += 1
         if self._fail_on_partition_call is not None and self.partition_calls == self._fail_on_partition_call:
             raise RuntimeError(f"parse batch {self.partition_calls} failed")
@@ -155,6 +155,7 @@ def test_page_batch_merge_covers_pages_one_through_twelve(tmp_path, monkeypatch,
         verbose=False,
     )
     monkeypatch.setattr(svc.settings, "INGESTION_MAX_PAGES_PER_BATCH", 5)
+    monkeypatch.setattr(svc.settings, "INGESTION_HEAVY_MAX_PAGES_PER_BATCH", 5)
 
     out = svc.ingest_pdf(str(file_path), document_id="doc-batch", role_allowed=role_allowed)
 
@@ -183,6 +184,7 @@ def test_all_or_nothing_failure_at_parse_batch_two_leaves_no_persistence(tmp_pat
         verbose=False,
     )
     monkeypatch.setattr(svc.settings, "INGESTION_MAX_PAGES_PER_BATCH", 5)
+    monkeypatch.setattr(svc.settings, "INGESTION_HEAVY_MAX_PAGES_PER_BATCH", 5)
 
     with pytest.raises(ValueError, match="ingestion_extraction_failed"):
         svc.ingest_pdf(str(file_path), document_id="doc-aon", role_allowed=role_allowed)
@@ -235,6 +237,7 @@ def test_batch_boundary_heading_spanning_pages_five_and_six_produces_separate_ch
         verbose=False,
     )
     monkeypatch.setattr(svc.settings, "INGESTION_MAX_PAGES_PER_BATCH", 5)
+    monkeypatch.setattr(svc.settings, "INGESTION_HEAVY_MAX_PAGES_PER_BATCH", 5)
 
     out = svc.ingest_pdf(str(file_path), document_id="doc-boundary", role_allowed=role_allowed)
     pages_five_and_six = [

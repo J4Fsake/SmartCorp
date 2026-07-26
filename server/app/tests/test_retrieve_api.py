@@ -149,6 +149,31 @@ def test_retrieve_dependency_error_returns_consistent_error(monkeypatch):
     assert detail["details"] == {}
 
 
+def test_healthz_includes_sparse_embedding_model():
+    client = TestClient(app)
+    response = client.get("/healthz")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "ok"
+    assert payload["sparse_embedding_model"] == "Qdrant/bm25"
+    assert payload["sparse_model_ready"] is True
+
+
+def test_healthz_degraded_when_sparse_model_not_ready(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.embedding_factory.is_sparse_model_ready",
+        lambda: False,
+    )
+    client = TestClient(app)
+    response = client.get("/healthz")
+
+    assert response.status_code == 503
+    payload = response.json()
+    assert payload["status"] == "degraded"
+    assert payload["sparse_model_ready"] is False
+
+
 def test_retrieve_fallback_behavior_keeps_success_response(monkeypatch):
     from app.routers import retrieval as retrieval_router
 

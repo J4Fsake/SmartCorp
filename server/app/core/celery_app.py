@@ -1,6 +1,11 @@
+import logging
+
 from celery import Celery
+from celery.signals import worker_process_init
 
 from app.core.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 settings = get_settings()
 
@@ -25,3 +30,13 @@ celery_app.conf.update(
         },
     },
 )
+
+
+@worker_process_init.connect
+def warm_sparse_model_on_worker_start(**_kwargs) -> None:
+    from app.services.embedding_factory import warm_sparse_model
+
+    if warm_sparse_model():
+        logger.info("celery_sparse_model_warm_ok")
+    else:
+        logger.error("celery_sparse_model_warm_failed")

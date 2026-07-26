@@ -1,0 +1,24 @@
+{
+  "description": "Vietnamese diacritic-insensitive sparse recall golden fixtures (requires post-deploy re-ingest).",
+  "requires_reingest": true,
+  "cases": [
+    {
+      "id": "vi_diacritic_fold_bge",
+      "language": "vi",
+      "query": "nghi phep",
+      "content_marker": "nghỉ phép",
+      "expected_chunk_id": "golden-vi-leave-chunk",
+      "reranker_mode": "bge",
+      "top_k": 5
+    },
+    {
+      "id": "vi_diacritic_fold_none",
+      "language": "vi",
+      "query": "nghi phep",
+      "content_marker": "nghỉ phép",
+      "expected_chunk_id": "golden-vi-leave-chunk",
+      "reranker_mode": "none",
+      "top_k": 5
+    }
+  ]
+}
