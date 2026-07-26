@@ -11,6 +11,14 @@ export interface ChatUiMessage {
   citations?: ChatCitationResponse[];
   isStreaming?: boolean;
   error?: boolean;
+  /** Backend/client stream error.code for locale-aware notices. */
+  errorCode?: string | null;
+  /** Optional UI locale override (`vi` | `en`). */
+  locale?: string | null;
+  /** Router-detected language when locale setting is unavailable. */
+  language?: string | null;
+  /** Pipeline phase id while waiting for first token (stream.phase.*). */
+  streamPhase?: string | null;
   // The user text that produced this assistant turn, kept so an error turn can retry.
   retryText?: string;
 }

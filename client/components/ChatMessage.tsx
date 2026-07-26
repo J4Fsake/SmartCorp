@@ -1,15 +1,16 @@
 import { ChatUiMessage } from '@/lib/types';
-import { Sparkles, Copy, ThumbsUp, ThumbsDown, AlertTriangle, HelpCircle, RotateCw } from 'lucide-react';
+import {
+  abstainNotice,
+  resolveChatLocale,
+  streamErrorNotice,
+  streamPhaseNotice,
+} from '@/lib/chat-i18n';
+import { Sparkles, Copy, ThumbsUp, ThumbsDown, AlertTriangle, HelpCircle, RotateCw, Info } from 'lucide-react';
 
 interface ChatMessageProps {
   message: ChatUiMessage;
   onRetry: (assistantId: string, text: string) => void;
 }
-
-const ABSTAIN_COPY: Record<string, string> = {
-  no_context: "I couldn't find any documents you have access to that cover this. Try rephrasing or asking about something else.",
-  low_confidence: "I found some material but wasn't confident enough to answer reliably. Try adding more detail to your question.",
-};
 
 export function ChatMessage({ message, onRetry }: ChatMessageProps) {
   if (message.role === 'user') {
@@ -23,6 +24,7 @@ export function ChatMessage({ message, onRetry }: ChatMessageProps) {
     );
   }
 
+  const locale = resolveChatLocale(message.locale, message.language);
   const isError = message.status === 'error';
   const isClarify = message.status === 'clarify';
   const isAbstain = message.status === 'abstain';
@@ -40,17 +42,27 @@ export function ChatMessage({ message, onRetry }: ChatMessageProps) {
             <span className="whitespace-pre-wrap">{message.content}</span>
           </div>
         ) : isAbstain ? (
-          <div className="text-sm text-slate-700 whitespace-pre-wrap">
-            {ABSTAIN_COPY[message.abstainReason ?? ''] ?? "I don't have enough information to answer that."}
+          <div className="flex items-start gap-2 text-sm text-slate-600">
+            <Info className="h-4 w-4 mt-0.5 flex-shrink-0 text-slate-400" aria-hidden />
+            <span className="whitespace-pre-wrap">
+              {abstainNotice(message.abstainReason, locale)}
+            </span>
           </div>
         ) : isError ? (
           <div className="flex items-start gap-2 text-sm text-red-600">
             <AlertTriangle className="h-4 w-4 mt-0.5 flex-shrink-0" />
-            <span>{message.content || 'Something went wrong while answering.'}</span>
+            <span>
+              {message.errorCode
+                ? streamErrorNotice(message.errorCode, locale)
+                : message.content || streamErrorNotice('LLM_GENERATION_FAILED', locale)}
+            </span>
           </div>
         ) : (
           <div className="text-sm leading-relaxed text-slate-900 whitespace-pre-wrap">
-            {message.content}
+            {message.content ||
+              (message.isStreaming
+                ? streamPhaseNotice(message.streamPhase, locale)
+                : '')}
             {message.isStreaming ? (
               <span className="inline-block w-1.5 h-4 ml-0.5 align-middle bg-slate-900 animate-pulse" />
             ) : null}
@@ -60,7 +72,7 @@ export function ChatMessage({ message, onRetry }: ChatMessageProps) {
         {isPartial ? (
           <div className="mt-3 flex items-center gap-2 text-xs text-amber-600">
             <AlertTriangle className="h-3.5 w-3.5 flex-shrink-0" />
-            <span>Answer may be incomplete — generation was interrupted.</span>
+            <span>{streamErrorNotice(message.errorCode, locale)}</span>
           </div>
         ) : null}
 

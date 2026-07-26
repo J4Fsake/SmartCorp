@@ -25,11 +25,14 @@ services:
       retries: 10
 
   reranker:
+    profiles: ["rerank"]
     image: smartcope-reranker:local
     build:
       context: ./reranker
       dockerfile: Dockerfile
     restart: unless-stopped
+    mem_limit: 3g
+    cpus: "2.0"
     ports:
       - "8002:8000"
     environment:
@@ -54,6 +57,7 @@ services:
       context: ./server
       dockerfile: Dockerfile
     restart: unless-stopped
+    mem_limit: 2g
     ports:
       - "8001:8000"
     env_file:
@@ -63,16 +67,15 @@ services:
       QDRANT_HOST: http://qdrant:6333
       CORS_ORIGINS: http://localhost:3000,http://localhost:3001
       BGE_RERANKER_URL: http://reranker:8000/rerank
+      FASTEMBED_CACHE_PATH: /root/.cache/fastembed
     volumes:
       - ./server/app:/app/app
       - ./server/.env:/app/.env:ro
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+      - fastembed_cache:/root/.cache/fastembed
     depends_on:
       redis:
         condition: service_healthy
       qdrant:
-        condition: service_healthy
-      reranker:
         condition: service_healthy
     healthcheck:
       test:
@@ -85,22 +88,25 @@ services:
       retries: 10
 
   # Heavy ingestion (parse/OCR). Peak RAM scales with INGESTION_MAX_PAGES_PER_BATCH and
-  # hi_res rasterization — not eliminated by batching alone. Optional host cap (ops only;
-  # not a substitute for page batching or the worker-lost delivery cap):
-  #   mem_limit: 4g
+  # hi_res rasterization — not eliminated by batching alone. Host cap below is ops-only;
+  # not a substitute for page batching or the worker-lost delivery cap.
   # Each additional replica adds another concurrent heavy task (--concurrency=1); budget
   # host RAM as replicas × expected peak, or enable INGESTION_DISTRIBUTED_LIMIT_ENABLED.
   worker-heavy:
     image: smartcope-backend:local
     restart: unless-stopped
+    mem_limit: 4g
+    cpus: "2.0"
     env_file:
       - ./server/.env
       - ./.env.docker
     environment:
       QDRANT_HOST: http://qdrant:6333
+      FASTEMBED_CACHE_PATH: /root/.cache/fastembed
     volumes:
       - ./server/app:/app/app
       - ./server/.env:/app/.env:ro
+      - fastembed_cache:/root/.cache/fastembed
     command:
       [
         "celery",
@@ -114,36 +120,6 @@ services:
         "--prefetch-multiplier=1",
         "--max-tasks-per-child=5",
         "--max-memory-per-child=2000000",
-      ]
-    depends_on:
-      redis:
-        condition: service_healthy
-      qdrant:
-        condition: service_healthy
-
-  worker-light:
-    image: smartcope-backend:local
-    restart: unless-stopped
-    env_file:
-      - ./server/.env
-      - ./.env.docker
-    environment:
-      QDRANT_HOST: http://qdrant:6333
-    volumes:
-      - ./server/app:/app/app
-      - ./server/.env:/app/.env:ro
-    command:
-      [
-        "celery",
-        "-A",
-        "app.core.celery_app.celery_app",
-        "worker",
-        "--loglevel=info",
-        "-Q",
-        "ingestion_light",
-        "--concurrency=2",
-        "--prefetch-multiplier=1",
-        "--max-tasks-per-child=5",
       ]
     depends_on:
       redis:
@@ -233,3 +209,4 @@ volumes:
   client_node_modules:
   client_next:
   reranker_models:
+  fastembed_cache:

@@ -8,6 +8,7 @@ from app.core.retrieval import RetrievalDependencyError, RetrievalService
 from app.db.database import get_db
 from app.model.user import User
 from app.schemas.retrieval import RetrieveRequest, RetrieveResponse, RetrievalChunkResponse
+from app.services.embedding_factory import build_embedding_service
 from app.services.embedding_service import EmbeddingService
 from app.services.qdrant_service import QdrantService
 
@@ -22,7 +23,7 @@ def _build_embedding_service() -> EmbeddingService:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="GEMINI_API_KEY is required for retrieval embeddings",
         )
-    return EmbeddingService(client=None, _sparse_model=None)
+    return build_embedding_service()
 
 
 def _build_retrieval_service(db: Session, qdrant_service: QdrantService) -> RetrievalService:

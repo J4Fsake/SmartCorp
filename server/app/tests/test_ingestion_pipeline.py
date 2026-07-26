@@ -29,7 +29,7 @@ class StubChunkingService:
             if metadata is not None and getattr(metadata, "page_number", None) is not None:
                 metadata.page_number = int(metadata.page_number) + offset
 
-    def partition_document(self, _file_path, filename=None):
+    def partition_document(self, _file_path, filename=None, **_kwargs):
         del filename
         self.partition_calls += 1
         if self._raise_partition:

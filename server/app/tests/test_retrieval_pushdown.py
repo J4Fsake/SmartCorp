@@ -23,7 +23,10 @@ class DummyEmbeddingService:
         return [[0.1, 0.2, 0.3] for _ in texts]
 
     def embed_sparse(self, texts):
-        return [type("Sparse", (), {"indices": [], "values": []})() for _ in texts]
+        return [
+            type("Sparse", (), {"indices": [0, 1], "values": [0.5, 0.3]})()
+            for _ in texts
+        ]
 
 
 class RecordingQdrantService:

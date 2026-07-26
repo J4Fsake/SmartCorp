@@ -59,19 +59,32 @@ class ChunkingService:
         finally:
             _EXTRACT_SEMAPHORE.release()
 
-    def _partition_document(self, file_input, filename: str | None = None):
+    def _partition_document(
+        self,
+        file_input,
+        filename: str | None = None,
+        *,
+        strategy: str | None = None,
+        enable_ocr: bool | None = None,
+        infer_tables: bool | None = None,
+    ):
         """Extract elements from PDF using unstructured"""
         label = filename or getattr(file_input, "name", "in-memory.pdf")
         if self.verbose:
             print(f"Partitioning document: {label}")
 
-        infer_tables = _SETTINGS.INGESTION_ENABLE_TABLE_EXTRACTION
-        extract_ocr = _SETTINGS.INGESTION_ENABLE_OCR
+        infer_tables = (
+            _SETTINGS.INGESTION_ENABLE_TABLE_EXTRACTION
+            if infer_tables is None
+            else infer_tables
+        )
+        extract_ocr = _SETTINGS.INGESTION_ENABLE_OCR if enable_ocr is None else enable_ocr
         extract_image_block_types = ["Image"] if extract_ocr else []
+        ocr_languages = _SETTINGS.ingestion_ocr_languages
 
-        # Fast-path: for text-first ingestion, avoid expensive hi_res table pipeline
-        # unless table extraction is explicitly required.
-        strategy = "hi_res" if infer_tables else "fast"
+        if strategy is None:
+            # Legacy fallback when callers do not pass per-batch overrides.
+            strategy = "hi_res" if infer_tables else "fast"
 
         with self._extraction_guard():
             elements = partition_pdf(
@@ -80,6 +93,7 @@ class ChunkingService:
                 infer_table_structure=infer_tables,
                 extract_image_block_types=extract_image_block_types,
                 extract_image_block_to_payload=False,
+                languages=ocr_languages,
             )
 
         table_count = sum(1 for element in elements if getattr(element, "category", None) == "Table")
@@ -419,8 +433,22 @@ class ChunkingService:
             if page_number is not None:
                 metadata.page_number = int(page_number) + offset
 
-    def partition_document(self, file_input, filename: str | None = None):
-        return self._partition_document(file_input, filename=filename)
+    def partition_document(
+        self,
+        file_input,
+        filename: str | None = None,
+        *,
+        strategy: str | None = None,
+        enable_ocr: bool | None = None,
+        infer_tables: bool | None = None,
+    ):
+        return self._partition_document(
+            file_input,
+            filename=filename,
+            strategy=strategy,
+            enable_ocr=enable_ocr,
+            infer_tables=infer_tables,
+        )
 
     def create_chunks_by_title(self, elements):
         return self._create_chunks_by_title(elements)

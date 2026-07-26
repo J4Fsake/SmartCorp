@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, File, FileText, RefreshCw, X } from 'lucide-react';
 
 import { getProcessingQueue, type ProcessingQueueItem } from '@/lib/auth-api';
+import { subscribeDocumentsChanged } from '@/lib/documents-events';
 
 type QueueFileType = 'pdf' | 'docx' | 'txt' | 'md' | 'other';
 type QueueVisualTone = 'primary' | 'error';
@@ -142,6 +143,15 @@ export function ProcessingQueue() {
         window.clearTimeout(pollingTimeoutRef.current);
       }
     };
+  }, [loadQueue]);
+
+  useEffect(() => {
+    const unsubscribe = subscribeDocumentsChanged(() => {
+      setPollStep(0);
+      void loadQueue(true);
+    });
+
+    return unsubscribe;
   }, [loadQueue]);
 
   useEffect(() => {

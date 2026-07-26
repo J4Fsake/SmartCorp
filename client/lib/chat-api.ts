@@ -61,6 +61,7 @@ export interface AskChatbotOptions {
 export interface AskChatbotHandlers {
   onMetadata?: (meta: { thread_id: string; citations: ChatCitationResponse[]; retrieved_chunks: RetrievalChunkResponse[] }) => void;
   onToken?: (delta: string) => void;
+  onPhase?: (phase: string) => void;
   onStatus?: (status: ChatStatus) => void;
 }
 
@@ -233,6 +234,13 @@ async function consumeStream(
     for await (const { event, data } of parseSseStream(body, options.signal)) {
       const payload = (data ?? {}) as Record<string, unknown>;
       switch (event) {
+        case 'phase': {
+          const phase = String(payload.phase ?? '');
+          if (phase) {
+            handlers.onPhase?.(phase);
+          }
+          break;
+        }
         case 'metadata': {
           result.thread_id = String(payload.thread_id ?? result.thread_id);
           result.citations = (payload.citations as ChatCitationResponse[]) ?? [];
@@ -260,8 +268,18 @@ async function consumeStream(
         case 'done': {
           const doneStatus = String(payload.status ?? 'success') as ChatStatus;
           result.status = doneStatus;
+          result.thread_id = String(payload.thread_id ?? result.thread_id);
           result.partial_success = Boolean(payload.partial_success) || result.partial_success;
           result.answer = (payload.answer as string | null) ?? (answer || null);
+          result.clarify = doneStatus === 'clarify';
+          result.abstain = doneStatus === 'abstain';
+          result.clarification_prompt =
+            (payload.clarification_prompt as string | null) ?? null;
+          result.abstain_reason =
+            (payload.abstain_reason as AbstainReason | null) ?? null;
+          if (payload.error && typeof payload.error === 'object') {
+            result.error = payload.error as ChatError;
+          }
           break;
         }
         default:
@@ -274,7 +292,11 @@ async function consumeStream(
     result.status = answer ? 'partial_success' : 'error';
     result.partial_success = Boolean(answer);
     if (!result.error) {
-      result.error = toChatError(error);
+      result.error = {
+        code: 'NETWORK_INTERRUPTED',
+        message:
+          error instanceof Error ? error.message : 'Connection lost during streaming.',
+      };
     }
     handlers.onStatus?.(result.status);
     return result;

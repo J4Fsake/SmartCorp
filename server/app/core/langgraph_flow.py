@@ -4,11 +4,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 import json
+import unicodedata
 from typing import Any, Literal, TypedDict
 from uuid import UUID
 
 from app.core.chatbot_contract import RetrievalContract
 from app.core.config import get_settings
+from app.helpers.text_normalize import normalize_for_sparse
 from app.prompts import (
     CHATBOT_ANSWER_PROMPT,
     CHATBOT_CLARIFY_PROMPT,
@@ -315,9 +317,171 @@ def init_chat_state(
     )
 
 
+def _normalize_for_marker_match(text: str) -> str:
+    return normalize_for_sparse(text).lower()
+
+
+def _query_contains_marker_phrase(normalized: str, marker: str) -> bool:
+    query_tokens = normalized.split()
+    marker_tokens = marker.split()
+    if not marker_tokens or len(marker_tokens) > len(query_tokens):
+        return False
+    window = len(marker_tokens)
+    for index in range(len(query_tokens) - window + 1):
+        if query_tokens[index : index + window] == marker_tokens:
+            return True
+    return False
+
+
+def _query_matches_any_marker_phrase(normalized: str, markers: list[str]) -> bool:
+    return any(_query_contains_marker_phrase(normalized, marker) for marker in markers)
+
+
+def query_has_vietnamese_diacritics(text: str) -> bool:
+    if "đ" in text.lower():
+        return True
+    decomposed = unicodedata.normalize("NFD", text)
+    return any(unicodedata.category(char) == "Mn" for char in decomposed)
+
+
+def matches_vi_noise_markers(text: str) -> bool:
+    normalized = _normalize_for_marker_match(text)
+    return any(marker in normalized for marker in VI_NOISE_MARKERS)
+
+
+def resolve_retrieval_query(state: ChatState) -> str:
+    return (
+        str(state.get("rewritten_query") or "").strip()
+        or str(state.get("contextualized_query") or "").strip()
+        or str(state.get("active_query") or "").strip()
+        or str(state.get("current_query") or "").strip()
+    )
+
+
+def resolve_grade_language(state: ChatState) -> tuple[str, str]:
+    router_language = str(state.get("language") or "unknown").strip().lower()
+    if router_language in {"vi", "en", "mixed"}:
+        return router_language, "router"
+
+    retrieval_query = resolve_retrieval_query(state)
+    if query_has_vietnamese_diacritics(retrieval_query) or matches_vi_noise_markers(retrieval_query):
+        return "vi", "heuristic"
+
+    return "unknown", "default"
+
+
+def resolve_confidence_threshold(*, language: str, is_fallback: bool) -> float:
+    settings = get_settings()
+    if is_fallback:
+        return float(settings.CONFIDENCE_THRESHOLD_FALLBACK)
+    if language == "vi":
+        return float(settings.CONFIDENCE_THRESHOLD_VI)
+    return float(settings.CONFIDENCE_THRESHOLD)
+
+
+def resolve_grade_score(top_doc: dict[str, Any]) -> tuple[float, float, str, bool]:
+    is_fallback = bool(top_doc.get("is_fallback", False))
+    has_rerank_score = "rerank_score" in top_doc and top_doc.get("rerank_score") is not None
+
+    if not is_fallback and not has_rerank_score:
+        is_fallback = True
+
+    if is_fallback:
+        score = float(top_doc.get("normalized_score", top_doc.get("score", 0.0)) or 0.0)
+        threshold = float(get_settings().CONFIDENCE_THRESHOLD_FALLBACK)
+        return score, threshold, "normalized_score", True
+
+    if has_rerank_score:
+        score = float(top_doc.get("rerank_score", 0.0) or 0.0)
+        return score, 0.0, "rerank_score", False
+
+    score = float(top_doc.get("normalized_score", top_doc.get("score", 0.0)) or 0.0)
+    return score, 0.0, "normalized_score", False
+
+
+def _language_aware_rewrite_suffix(language: str) -> str:
+    return VI_REWRITE_SUFFIX if language == "vi" else EN_REWRITE_SUFFIX
+
+
+def grade_retry_rewrite(state: ChatState) -> ChatState:
+    retry_count = int(state.get("retry_count", 0)) + 1
+    state["retry_count"] = retry_count
+    if retry_count > 3:
+        state["node_state"] = NodeState.FALLBACK_ANSWER.value
+        state["status"] = "rewrite_budget_exhausted"
+        return state
+
+    base_query = str(
+        state.get("contextualized_query") or state.get("current_query", "") or ""
+    ).strip()
+    language, _ = resolve_grade_language(state)
+    suffix = _language_aware_rewrite_suffix(language)
+    rewritten_query = base_query
+
+    try:
+        from app.services.gemini_client import gemini_generate_content
+
+        generated = gemini_generate_content(
+            prompt=f"{CHATBOT_REWRITE_PROMPT}\n\nQuery: {base_query}",
+            model=get_settings().GEMINI_GENERATE_MODEL,
+            temperature=0.0,
+            system_instruction="Return only the rewritten query text.",
+        ).strip()
+        if generated and generated != base_query:
+            rewritten_query = generated
+        else:
+            rewritten_query = f"{base_query} {suffix}".strip()
+    except Exception:
+        rewritten_query = f"{base_query} {suffix}".strip()
+
+    state["rewritten_query"] = rewritten_query
+    state["active_query"] = rewritten_query
+    state["status"] = "query_rewritten"
+    state["node_state"] = NodeState.RETRIEVAL.value
+    return state
+
+
+# Vietnamese typo/noise markers for contextualize-skip heuristic only.
+# Purpose: detect VI queries that need LLM cleaning on a new thread (same role as
+# English entries in REWRITE_MARKERS). MUST NOT be merged with VI_AMBIGUOUS_MARKERS.
+VI_NOISE_MARKERS: list[str] = [
+    "chinh sach",
+    "nghi phep",
+    "bao hiem",
+    "hop dong",
+    "quy dinh",
+    "nhan vien",
+    "luong",
+    "phep",
+]
+
 # Shared constant: typo/noise markers used by BOTH the contextualize skip check
-# and the router fallback. Extracted to prevent drift (2.5).
-REWRITE_MARKERS: list[str] = ["plz", "pls", "policyy", "comapny", "polciy", "contsact", "explane", "relevent"]
+# and the router fallback. English typos plus VI_NOISE_MARKERS (contextualize-skip only).
+REWRITE_MARKERS: list[str] = [
+    "plz",
+    "pls",
+    "policyy",
+    "comapny",
+    "polciy",
+    "contsact",
+    "explane",
+    "relevent",
+    *VI_NOISE_MARKERS,
+]
+
+# Vietnamese ambiguity markers for fallback router clarify routing only.
+# Purpose: detect fragments lacking standalone meaning on a new thread.
+# MUST NOT be conflated with VI_NOISE_MARKERS / REWRITE_MARKERS.
+VI_AMBIGUOUS_MARKERS: list[str] = [
+    "cai nay",
+    "cai kia",
+    "the con",
+    "con cai",
+    "cai do",
+]
+
+VI_REWRITE_SUFFIX = "chính sách hiện hành"
+EN_REWRITE_SUFFIX = "relevant policy current version"
 
 
 def contextualize_query_node(state: ChatState) -> ChatState:
@@ -344,7 +508,7 @@ def contextualize_query_node(state: ChatState) -> ChatState:
     history_turns: list[dict] = state.get("history_turns") or []
 
     # 2.5 — skip when history is empty AND no noise markers detected
-    normalized_query = " ".join(original_query.lower().split())
+    normalized_query = _normalize_for_marker_match(original_query)
     has_noise = any(marker in normalized_query for marker in REWRITE_MARKERS)
     if not history_turns and not has_noise:
         state["contextualized_query"] = original_query
@@ -439,7 +603,7 @@ def router_node(state: ChatState) -> ChatState:
         state["node_state"] = NodeState.FALLBACK_ANSWER.value
         return state
 
-    decision = _classify_query_with_llm(query)
+    decision = _classify_query_with_llm(query, history_turns=state.get("history_turns") or [])
     action = str(decision.get("action", QueryAction.RETRIEVE.value) or QueryAction.RETRIEVE.value)
     confidence = float(decision.get("confidence", 0.0) or 0.0)
     language = str(decision.get("language", "unknown") or "unknown")
@@ -511,7 +675,7 @@ def clarify_query_node(state: ChatState) -> ChatState:
 
 
 
-def _classify_query_with_llm(query: str) -> RouterDecision:
+def _classify_query_with_llm(query: str, *, history_turns: list | None = None) -> RouterDecision:
     try:
         from app.services.gemini_client import gemini_generate_content, GeminiError
         prompt = f"{CHATBOT_ROUTER_PROMPT}\n\nQuery: {query}"
@@ -525,7 +689,7 @@ def _classify_query_with_llm(query: str) -> RouterDecision:
             raw_text = raw_text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
         data = json.loads(raw_text or "{}")
         if not isinstance(data, dict):
-            return _classify_query_fallback(query)
+            return _classify_query_fallback(query, history_turns=history_turns)
         return {
             "action": str(data.get("action", QueryAction.RETRIEVE.value)),
             "confidence": float(data.get("confidence", 0.0) or 0.0),
@@ -533,18 +697,20 @@ def _classify_query_with_llm(query: str) -> RouterDecision:
             "reason": str(data.get("reason", "") or ""),
         }
     except Exception:
-        return _classify_query_fallback(query)
+        return _classify_query_fallback(query, history_turns=history_turns)
 
 
 
-def _classify_query_fallback(query: str) -> RouterDecision:
-    normalized = " ".join(query.lower().split())
+def _classify_query_fallback(query: str, *, history_turns: list | None = None) -> RouterDecision:
+    normalized = _normalize_for_marker_match(query)
     token_count = len(normalized.split())
     ambiguous_markers = ["help", "unclear", "not sure", "please clarify", "what do you mean", "huh", "this", "that", "it"]
     action_markers = ["create", "update", "delete", "export", "send", "approve", "generate report", "schedule", "trigger"]
 
     if not normalized:
         return {"action": QueryAction.FALLBACK.value, "confidence": 0.0, "language": "unknown", "reason": "empty_query"}
+    if not history_turns and _query_matches_any_marker_phrase(normalized, VI_AMBIGUOUS_MARKERS):
+        return {"action": QueryAction.CLARIFY.value, "confidence": 0.6, "language": "unknown", "reason": "ambiguous_vi_query"}
     if len(normalized) < 4 or normalized in {"it", "this", "that"} or any(marker in normalized for marker in ambiguous_markers):
         return {"action": QueryAction.CLARIFY.value, "confidence": 0.6, "language": "unknown", "reason": "ambiguous_query"}
     if any(marker in normalized for marker in action_markers):
@@ -581,46 +747,10 @@ def grade_documents_node(state: ChatState) -> ChatState:
 
 def rewrite_query_node(state: ChatState) -> ChatState:
     """
-    Rewrite the query only when retrieval quality is insufficient or the router
-    marked the query as rewrite-required.
+    Deprecated legacy stub — delegates to grade_retry_rewrite so behavior matches
+    ChatbotFlowBuilder._rewrite (canonical path per ADR-0012 / design D4).
     """
-    retry_count = int(state.get("retry_count", 0)) + 1
-    state["retry_count"] = retry_count
-
-    if retry_count > 3:
-        state["node_state"] = NodeState.FALLBACK_ANSWER.value
-        state["status"] = "rewrite_budget_exhausted"
-        state["fallback_reason"] = "rewrite_budget_exhausted"
-        return state
-
-    original_query = state.get("original_query") or state.get("current_query", "")
-    active_query = str(state.get("active_query") or state.get("current_query", "")).strip()
-    rewritten_query = active_query
-    try:
-        from app.services.gemini_client import gemini_generate_content
-
-        generated = gemini_generate_content(
-            prompt=f"{CHATBOT_REWRITE_PROMPT}\n\nQuery: {active_query}",
-            model=get_settings().GEMINI_GENERATE_MODEL,
-            temperature=0.0,
-            system_instruction="Return only the rewritten query text.",
-        ).strip()
-        if generated:
-            rewritten_query = generated
-    except Exception:
-        rewritten_query = f"{active_query} relevant policy current version".strip()
-    state["rewritten_query"] = rewritten_query
-    state["active_query"] = rewritten_query
-    state["current_query"] = rewritten_query
-    state["needs_rewrite"] = False
-    state["status"] = "query_rewritten"
-    state["node_state"] = NodeState.RETRIEVAL.value
-    state["answer_metadata"] = {
-        "original_query": original_query,
-        "rewritten_query": rewritten_query,
-        "prompt": CHATBOT_REWRITE_PROMPT,
-    }
-    return state
+    return grade_retry_rewrite(state)
 
 
 def tool_use_node(state: ChatState) -> ChatState:

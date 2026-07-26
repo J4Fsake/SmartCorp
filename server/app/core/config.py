@@ -64,7 +64,14 @@ class Settings(BaseSettings):
     INGESTION_ENABLE_ARTIFACT_STORAGE: bool = False
     INGESTION_ENABLE_TABLE_EXTRACTION: bool = True
     INGESTION_ENABLE_OCR: bool = True
+    # Comma-separated Tesseract/Unstructured language codes (e.g. "vie,eng").
+    # Passed to partition_pdf(languages=...); empty/invalid falls back to vie+eng.
+    INGESTION_OCR_LANGUAGES: str = "vie,eng"
     INGESTION_ENABLE_TABLE_EXTRACTION_AUTO: bool = True
+    INGESTION_ENABLE_OCR_AUTO: bool = True
+    INGESTION_OCR_TEXT_CHAR_THRESHOLD: int = 60
+    INGESTION_TABLE_LINE_THRESHOLD: int = 8
+    INGESTION_HEAVY_MAX_PAGES_PER_BATCH: int = 2
     INGESTION_TABLE_SUMMARY_MAX_CALLS: int = 6
     INGESTION_TABLE_SUMMARY_BATCH_SIZE: int = 3
     INGESTION_TABLE_SUMMARY_MIN_TEXT_CHARS: int = 200
@@ -102,6 +109,13 @@ class Settings(BaseSettings):
     GEMINI_EMBEDDING_MAX_RETRIES: int = 5
     GEMINI_EMBEDDING_RETRY_BASE_SECONDS: float = 2.0
     GEMINI_EMBEDDING_RETRY_MAX_SECONDS: float = 60.0
+    # Minimum pause between consecutive embed HTTP batches (free-tier RPM pacing).
+    GEMINI_EMBEDDING_MIN_INTERVAL_SECONDS: float = 0.7
+    SPARSE_EMBEDDING_MODEL: str = "Qdrant/bm25"
+    EMBEDDING_MAX_CHARS: int = 8000
+    # ISO-8601 UTC timestamp for normalization deploy; when set, reingest_pending_count
+    # tracks ready documents not re-indexed since this moment (latest succeeded job).
+    NORMALIZATION_DEPLOYED_AT: str | None = None
     # generateContent models. gemini-2.0-* were shut down 2026-06-01; use current replacements.
     # Lightweight default (table summaries, query routing).
     GEMINI_GENERATE_MODEL: str = "gemini-3.1-flash-lite"
@@ -112,7 +126,8 @@ class Settings(BaseSettings):
     RERANK_K: int = 30
     MAX_CONTEXT_TOKENS: int = 30000
     CONFIDENCE_THRESHOLD: float = 0.55
-    CONFIDENCE_THRESHOLD_FALLBACK: float = 0.7
+    CONFIDENCE_THRESHOLD_VI: float = 0.50
+    CONFIDENCE_THRESHOLD_FALLBACK: float = 0.60
     RERANKER_TIMEOUT_SECONDS: float = 2.5
     RERANKER_CONNECT_TIMEOUT_SECONDS: float = 1.0
     RERANKER_MAX_CONCURRENCY: int = 2
@@ -124,6 +139,8 @@ class Settings(BaseSettings):
     COHERE_RERANK_MODEL: str = "rerank-v3.5"
     CONVERSATION_HISTORY_TURNS: int = 5
     CONTEXTUALIZE_TIMEOUT_MS: int = 5000
+    # Wall-clock / HTTP timeout for streamed answer generation (SSE path).
+    STREAM_TIMEOUT_SECONDS: int = 60
 
     @property
     def gemini_embedding_model_resource(self) -> str:
@@ -196,6 +213,13 @@ class Settings(BaseSettings):
         return self._parse_csv_or_json_list(
             self.INGESTION_DEFAULT_ALLOWED_ROLES,
             default=["admin", "analyst"],
+        )
+
+    @property
+    def ingestion_ocr_languages(self) -> list[str]:
+        return self._parse_csv_or_json_list(
+            self.INGESTION_OCR_LANGUAGES,
+            default=["vie", "eng"],
         )
 
 

@@ -1,0 +1,24 @@
+{
+  "description": "English recall regression golden fixtures (requires post-deploy re-ingest).",
+  "requires_reingest": true,
+  "cases": [
+    {
+      "id": "en_annual_leave_bge",
+      "language": "en",
+      "query": "annual leave policy",
+      "content_marker": "annual leave policy",
+      "expected_chunk_id": "golden-en-leave-chunk",
+      "reranker_mode": "bge",
+      "top_k": 5
+    },
+    {
+      "id": "en_annual_leave_none",
+      "language": "en",
+      "query": "annual leave policy",
+      "content_marker": "annual leave policy",
+      "expected_chunk_id": "golden-en-leave-chunk",
+      "reranker_mode": "none",
+      "top_k": 5
+    }
+  ]
+}

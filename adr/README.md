@@ -32,6 +32,11 @@ Thư mục này lưu **quyết định kiến trúc bền vững** của SmartCo
 | 0007 | Conversation history lifecycle (citation persistence + permission re-check) | conversation-history | accepted |
 | 0008 | Ingestion OOM prevention and worker-lost retry cap | ingestion-resilience | superseded by ADR-0009 |
 | 0009 | Ingestion resilience — physical batching, redelivery cap, deferred upsert | ingestion-resilience | accepted |
+| 0010 | Query-time sparse embedding symmetry | document-retrieval | accepted |
+| 0011 | Vietnamese text normalization for retrieval | document-retrieval | accepted |
+| 0012 | Multilingual grade contract and grade-retry query resolution | rag-chat | accepted |
+| 0013 | Ingestion smart page routing | ingestion-resilience | accepted |
+| 0014 | Early SSE and phase events for streamed chatbot asks | rag-chat, chatbot-ui | accepted |
 
 ## Liên kết OpenSpec
 

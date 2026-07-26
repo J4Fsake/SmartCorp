@@ -31,12 +31,56 @@ from app.schemas.retrieval import (
     RetrievalChunkResponse,
 )
 from app.schemas.thread import ThreadDetailResponse, ThreadListItem, ThreadListResponse
+from app.services.embedding_factory import build_embedding_service
 from app.services.embedding_service import EmbeddingService
-from app.services.gemini_client import gemini_stream_generate_content
+from app.services.gemini_client import GeminiError, GeminiQuotaError, gemini_stream_generate_content
 from app.services.qdrant_service import QdrantService
 
 router = APIRouter(prefix="/chatbot", tags=["chatbot"])
 logger = logging.getLogger(__name__)
+
+_QUOTA_MARKERS = ("429", "resource_exhausted", "quota", "rate-limit", "rate_limit", "rate limit")
+
+_SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+# LangGraph node name → client-facing phase id (auth_context_loader / answer omitted).
+_GRAPH_NODE_PHASE: dict[str, str] = {
+    "contextualize_query": "contextualize",
+    "intent_router": "route",
+    "clarify_query": "clarify",
+    "retrieval": "retrieve",
+    "rerank": "rerank",
+    "grade": "grade",
+    "rewrite_query": "rewrite",
+    "fallback_answer": "fallback",
+}
+
+
+def _classify_stream_error(exc: BaseException) -> tuple[str, str]:
+    """Map stream exceptions to normative SSE error.code values (rag-chat / D7)."""
+    import requests
+
+    if isinstance(exc, GeminiQuotaError):
+        return (
+            "LLM_QUOTA_EXHAUSTED",
+            "AI quota or rate limit exhausted during answer generation.",
+        )
+    if isinstance(exc, (TimeoutError, requests.exceptions.Timeout)):
+        return (
+            "LLM_STREAM_TIMEOUT",
+            "Answer generation timed out during streaming.",
+        )
+    if isinstance(exc, GeminiError):
+        lowered = str(exc).lower()
+        if any(marker in lowered for marker in _QUOTA_MARKERS):
+            return (
+                "LLM_QUOTA_EXHAUSTED",
+                "AI quota or rate limit exhausted during answer generation.",
+            )
+    return (
+        "LLM_GENERATION_FAILED",
+        "Answer generation failed during streaming.",
+    )
 
 
 def _build_embedding_service() -> EmbeddingService:
@@ -47,7 +91,7 @@ def _build_embedding_service() -> EmbeddingService:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="GEMINI_API_KEY is required for the chatbot embedding service",
         )
-    return EmbeddingService(client=None, _sparse_model=None)
+    return build_embedding_service()
 
 
 def _build_retrieval_service(db: Session, qdrant_service: QdrantService) -> RetrievalService:
@@ -237,6 +281,70 @@ def _sse_event(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
 
+def _citations_from_state(result_state: dict) -> list[ChatCitationResponse]:
+    return [
+        ChatCitationResponse(
+            citation_no=int(item.get("citation_no", 0) or 0),
+            document_id=str(item.get("document_id", "")),
+            chunk_id=str(item.get("chunk_id", "")),
+            page_number=int(item.get("page_number", 0) or 0),
+            source_title=str(item.get("source_title", "") or ""),
+            snippet=str(item.get("chunk_text", "") or ""),
+        )
+        for item in result_state.get("citations", [])
+    ]
+
+
+def _retrieved_chunks_from_state(result_state: dict) -> list[RetrievalChunkResponse]:
+    return [
+        RetrievalChunkResponse.model_validate(item)
+        for item in result_state.get("selected_chunks", [])
+    ]
+
+
+def _normalized_status(result_state: dict) -> str:
+    raw_status = str(result_state.get("status", "error"))
+    return raw_status if raw_status in {"success", "abstain", "partial_success"} else "error"
+
+
+def _error_from_state(result_state: dict, status_val: str) -> ChatError | None:
+    if status_val not in {"abstain", "partial_success", "error"}:
+        return None
+    error_payload = result_state.get("error")
+    if isinstance(error_payload, dict):
+        return ChatError.model_validate(error_payload)
+    return ChatError(code="UNKNOWN_ERROR", message="Chat request failed.")
+
+
+def _log_chat_audit(
+    *,
+    current_user: User,
+    original_message: str,
+    result_state: dict,
+    thread_id: str,
+    status: str,
+    citations: list[ChatCitationResponse],
+    started_at: float,
+) -> None:
+    stream_meta = result_state.get("answer_metadata") or {}
+    latency_ms = int((time.perf_counter() - started_at) * 1000)
+    logger.info(
+        "chat_audit",
+        extra={
+            "user_id": str(current_user.id),
+            "original_message": original_message,
+            "contextualized_query": str(result_state.get("contextualized_query", "") or ""),
+            "rewritten_query": str(result_state.get("rewritten_query", "") or ""),
+            "contextualize_degraded": bool(stream_meta.get("contextualize_degraded", False)),
+            "contextualize_latency_ms": int(stream_meta.get("contextualize_latency_ms", 0) or 0),
+            "thread_id": thread_id,
+            "status": status,
+            "citation_ids": [f"{item.document_id}:{item.chunk_id}" for item in citations],
+            "latency_ms": latency_ms,
+        },
+    )
+
+
 def _stream_answer(
     *,
     should_persist: bool,
@@ -252,15 +360,21 @@ def _stream_answer(
     contextualized_query: str,
     contextualize_degraded: bool,
     contextualize_latency_ms: int,
+    include_metadata: bool = True,
+    emit_generate_phase: bool = True,
 ) -> Iterator[str]:
-    yield _sse_event(
-        "metadata",
-        {
-            "thread_id": thread_id,
-            "citations": [item.model_dump() for item in citations],
-            "retrieved_chunks": [item.model_dump() for item in retrieved_chunks],
-        },
-    )
+    if include_metadata:
+        yield _sse_event(
+            "metadata",
+            {
+                "thread_id": thread_id,
+                "citations": [item.model_dump() for item in citations],
+                "retrieved_chunks": [item.model_dump() for item in retrieved_chunks],
+            },
+        )
+
+    if emit_generate_phase:
+        yield _sse_event("phase", {"phase": "generate"})
 
     parts: list[str] = []
     stream_failed = False
@@ -270,19 +384,21 @@ def _stream_answer(
             model=get_settings().GEMINI_CHAT_MODEL,
             temperature=0.2,
             system_instruction=ANSWER_SYSTEM_INSTRUCTION,
+            timeout=get_settings().STREAM_TIMEOUT_SECONDS,
         ):
             parts.append(delta)
             yield _sse_event("token", {"delta": delta})
     except Exception as exc:  # noqa: BLE001 - surface any stream failure as partial_success
         stream_failed = True
+        error_code, error_message = _classify_stream_error(exc)
         yield _sse_event(
             "error",
             {
                 "status": "partial_success",
                 "partial_success": True,
                 "error": {
-                    "code": "LLM_GENERATION_FAILED",
-                    "message": "Answer generation failed during streaming.",
+                    "code": error_code,
+                    "message": error_message,
                     "details": {"error": str(exc)},
                 },
             },
@@ -325,23 +441,176 @@ def _stream_answer(
             "partial_success": stream_failed,
         },
     )
-    latency_ms = int((time.perf_counter() - started_at) * 1000)
-    logger.info(
-        "chat_audit",
-        extra={
-            "user_id": str(current_user.id),
-            "original_message": original_message,
-            # 2.2 — align stream audit with non-stream: record all query layers
+    _log_chat_audit(
+        current_user=current_user,
+        original_message=original_message,
+        result_state={
             "contextualized_query": contextualized_query,
             "rewritten_query": rewritten_query,
-            "contextualize_degraded": contextualize_degraded,
-            "contextualize_latency_ms": contextualize_latency_ms,
-            "thread_id": thread_id,
-            "status": final_status,
-            "citation_ids": [f"{item.document_id}:{item.chunk_id}" for item in citations],
-            "latency_ms": latency_ms,
+            "answer_metadata": {
+                "contextualize_degraded": contextualize_degraded,
+                "contextualize_latency_ms": contextualize_latency_ms,
+            },
         },
+        thread_id=thread_id,
+        status=final_status,
+        citations=citations,
+        started_at=started_at,
     )
+
+
+def _stream_ask(
+    *,
+    payload: ChatRequest,
+    current_user: User,
+    thread_id: str,
+    history_turns: list[dict],
+    qdrant_service: QdrantService,
+    started_at: float,
+    has_db: bool,
+) -> Iterator[str]:
+    stream_db = SessionLocal() if has_db else None
+    try:
+        retrieval_service = _build_retrieval_service(stream_db, qdrant_service)
+        flow = ChatbotFlowBuilder(
+            ChatGraphDeps(
+                retrieval_service=retrieval_service,
+                user_resolver=lambda _state: current_user,
+                answer_builder=None,
+            )
+        ).build()
+
+        contract = ChatbotContractService.resolve_retrieval_contract(stream_db, current_user)
+        state = init_chat_state(
+            session_id=thread_id,
+            user_id=str(current_user.id),
+            role_id=current_user.role_id,
+            role_name=contract.role_name,
+            current_query=payload.message,
+            retrieval_contract=contract,
+        )
+        state["stream"] = True
+        state["history_turns"] = history_turns
+
+        # Flush SSE connection before the graph runs (proxy/TTFB).
+        yield _sse_event("phase", {"phase": "contextualize"})
+
+        accumulated = dict(state)
+        for chunk in flow.stream(state, stream_mode="updates"):
+            for node_name, node_update in chunk.items():
+                phase = _GRAPH_NODE_PHASE.get(node_name)
+                if phase:
+                    yield _sse_event("phase", {"phase": phase})
+                if isinstance(node_update, dict):
+                    accumulated = {**accumulated, **node_update}
+        result_state = accumulated
+
+        response_thread_id = str(result_state.get("session_id", thread_id))
+        route = str(result_state.get("route", ""))
+
+        if route == Route.CLARIFICATION_REQUIRED.value:
+            clarification_prompt = str(
+                result_state.get("clarification_prompt")
+                or result_state.get("answer")
+                or ""
+            )
+            if stream_db is not None:
+                _persist_message(
+                    db=stream_db,
+                    current_user=current_user,
+                    thread_id=response_thread_id,
+                    role="assistant",
+                    content=clarification_prompt,
+                )
+                stream_db.commit()
+            yield _sse_event(
+                "done",
+                {
+                    "status": "clarify",
+                    "thread_id": response_thread_id,
+                    "answer": None,
+                    "partial_success": False,
+                    "clarification_prompt": clarification_prompt,
+                    "abstain_reason": None,
+                    "error": None,
+                },
+            )
+            _log_chat_audit(
+                current_user=current_user,
+                original_message=payload.message,
+                result_state=result_state,
+                thread_id=response_thread_id,
+                status="clarify",
+                citations=[],
+                started_at=started_at,
+            )
+            return
+
+        citations = _citations_from_state(result_state)
+        retrieved_chunks = _retrieved_chunks_from_state(result_state)
+        status_val = _normalized_status(result_state)
+
+        if status_val == "success" and result_state.get("stream_ready"):
+            stream_meta = result_state.get("answer_metadata") or {}
+            yield from _stream_answer(
+                should_persist=stream_db is not None,
+                current_user=current_user,
+                thread_id=response_thread_id,
+                prompt=str(result_state.get("stream_prompt", "") or ""),
+                citations=citations,
+                citation_records=list(result_state.get("citations", [])),
+                retrieved_chunks=retrieved_chunks,
+                started_at=started_at,
+                original_message=payload.message,
+                rewritten_query=str(result_state.get("rewritten_query", "") or ""),
+                contextualized_query=str(result_state.get("contextualized_query", "") or ""),
+                contextualize_degraded=bool(stream_meta.get("contextualize_degraded", False)),
+                contextualize_latency_ms=int(stream_meta.get("contextualize_latency_ms", 0) or 0),
+                include_metadata=True,
+                emit_generate_phase=True,
+            )
+            return
+
+        error = _error_from_state(result_state, status_val)
+        answer_text = str(result_state.get("answer") or "")
+        if stream_db is not None:
+            persist_result = _persist_message(
+                db=stream_db,
+                current_user=current_user,
+                thread_id=response_thread_id,
+                role="assistant",
+                content=answer_text,
+            )
+            if persist_result is not None and status_val in {"success", "partial_success"}:
+                _persist_citations(
+                    db=stream_db,
+                    message_id=persist_result[1],
+                    citations=list(result_state.get("citations", [])),
+                )
+            stream_db.commit()
+
+        done_payload: dict = {
+            "status": status_val,
+            "thread_id": response_thread_id,
+            "answer": result_state.get("answer"),
+            "partial_success": bool(result_state.get("partial_success", False)),
+            "clarification_prompt": None,
+            "abstain_reason": result_state.get("abstain_reason"),
+            "error": error.model_dump() if error is not None else None,
+        }
+        yield _sse_event("done", done_payload)
+        _log_chat_audit(
+            current_user=current_user,
+            original_message=payload.message,
+            result_state=result_state,
+            thread_id=response_thread_id,
+            status=status_val,
+            citations=citations,
+            started_at=started_at,
+        )
+    finally:
+        if stream_db is not None:
+            stream_db.close()
 
 
 @router.post("/ask", response_model=ChatResponse)
@@ -382,6 +651,21 @@ def ask_chatbot(
     )
     if db is not None:
         db.commit()
+
+    if payload.stream:
+        return StreamingResponse(
+            _stream_ask(
+                payload=payload,
+                current_user=current_user,
+                thread_id=thread_id,
+                history_turns=history_turns,
+                qdrant_service=qdrant_service,
+                started_at=started_at,
+                has_db=db is not None,
+            ),
+            media_type="text/event-stream",
+            headers=_SSE_HEADERS,
+        )
 
     retrieval_service = _build_retrieval_service(db, qdrant_service)
     flow = ChatbotFlowBuilder(
@@ -434,79 +718,21 @@ def ask_chatbot(
         )
         if db is not None:
             db.commit()
-        latency_ms = int((time.perf_counter() - started_at) * 1000)
-        logger.info(
-            "chat_audit",
-            extra={
-                "user_id": str(current_user.id),
-                "original_message": payload.message,
-                # 2.2 — audit log records all three query layers
-                "contextualized_query": str(result_state.get("contextualized_query", "") or ""),
-                "rewritten_query": str(result_state.get("rewritten_query", "") or ""),
-                "contextualize_degraded": bool(
-                    (result_state.get("answer_metadata") or {}).get("contextualize_degraded", False)
-                ),
-                "contextualize_latency_ms": int(
-                    (result_state.get("answer_metadata") or {}).get("contextualize_latency_ms", 0) or 0
-                ),
-                "thread_id": response.thread_id,
-                "status": response.status,
-                "citation_ids": [],
-                "latency_ms": latency_ms,
-            },
+        _log_chat_audit(
+            current_user=current_user,
+            original_message=payload.message,
+            result_state=result_state,
+            thread_id=response.thread_id,
+            status=response.status,
+            citations=[],
+            started_at=started_at,
         )
         return response
 
-    citations = [
-        ChatCitationResponse(
-            citation_no=int(item.get("citation_no", 0) or 0),
-            document_id=str(item.get("document_id", "")),
-            chunk_id=str(item.get("chunk_id", "")),
-            page_number=int(item.get("page_number", 0) or 0),
-            source_title=str(item.get("source_title", "") or ""),
-            snippet=str(item.get("chunk_text", "") or ""),
-        )
-        for item in result_state.get("citations", [])
-    ]
-    retrieved_chunks = [
-        RetrievalChunkResponse.model_validate(item)
-        for item in result_state.get("selected_chunks", [])
-    ]
-    raw_status = str(result_state.get("status", "error"))
-    status_val = raw_status if raw_status in {"success", "abstain", "partial_success"} else "error"
-
-    if payload.stream and status_val == "success" and result_state.get("stream_ready"):
-        response_thread_id = str(result_state.get("session_id", thread_id))
-        rewritten_query = str(result_state.get("rewritten_query", "") or "")
-        stream_meta = result_state.get("answer_metadata") or {}
-        return StreamingResponse(
-            _stream_answer(
-                should_persist=db is not None,
-                current_user=current_user,
-                thread_id=response_thread_id,
-                prompt=str(result_state.get("stream_prompt", "") or ""),
-                citations=citations,
-                citation_records=list(result_state.get("citations", [])),
-                retrieved_chunks=retrieved_chunks,
-                started_at=started_at,
-                original_message=payload.message,
-                rewritten_query=rewritten_query,
-                contextualized_query=str(result_state.get("contextualized_query", "") or ""),
-                contextualize_degraded=bool(stream_meta.get("contextualize_degraded", False)),
-                contextualize_latency_ms=int(stream_meta.get("contextualize_latency_ms", 0) or 0),
-            ),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
-
-    error_payload = result_state.get("error")
-    if status_val in {"abstain", "partial_success", "error"}:
-        if isinstance(error_payload, dict):
-            error = ChatError.model_validate(error_payload)
-        else:
-            error = ChatError(code="UNKNOWN_ERROR", message="Chat request failed.")
-    else:
-        error = None
+    citations = _citations_from_state(result_state)
+    retrieved_chunks = _retrieved_chunks_from_state(result_state)
+    status_val = _normalized_status(result_state)
+    error = _error_from_state(result_state, status_val)
 
     response = ChatResponse(
         status=status_val,  # type: ignore[arg-type]
@@ -537,26 +763,14 @@ def ask_chatbot(
                 citations=list(result_state.get("citations", [])),
             )
         db.commit()
-    latency_ms = int((time.perf_counter() - started_at) * 1000)
-    logger.info(
-        "chat_audit",
-        extra={
-            "user_id": str(current_user.id),
-            "original_message": payload.message,
-            # 2.2 — audit log records all three query layers; contextualized_query NOT in public response
-            "contextualized_query": str(result_state.get("contextualized_query", "") or ""),
-            "rewritten_query": str(result_state.get("rewritten_query", "") or ""),
-            "contextualize_degraded": bool(
-                (result_state.get("answer_metadata") or {}).get("contextualize_degraded", False)
-            ),
-            "contextualize_latency_ms": int(
-                (result_state.get("answer_metadata") or {}).get("contextualize_latency_ms", 0) or 0
-            ),
-            "thread_id": response.thread_id,
-            "status": response.status,
-            "citation_ids": [f"{item.document_id}:{item.chunk_id}" for item in response.citations],
-            "latency_ms": latency_ms,
-        },
+    _log_chat_audit(
+        current_user=current_user,
+        original_message=payload.message,
+        result_state=result_state,
+        thread_id=response.thread_id,
+        status=response.status,
+        citations=response.citations,
+        started_at=started_at,
     )
     return response
 

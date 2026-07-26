@@ -132,14 +132,19 @@ def test_rewrite_uses_llm_prompt_output(monkeypatch):
         )
     )
 
-    from app.core import chatbot_flow as chatbot_flow_module
+    from app.services import gemini_client as gc_module
 
     monkeypatch.setattr(
-        chatbot_flow_module,
+        gc_module,
         "gemini_generate_content",
         lambda **_: "What is the current leave policy for analysts?",
     )
-    rewritten = builder._rewrite({"current_query": "wht leave polciy analyst"})
+    rewritten = builder._rewrite(
+        {
+            "contextualized_query": "wht leave polciy analyst",
+            "current_query": "wht leave polciy analyst",
+        }
+    )
     assert rewritten["rewritten_query"] == "What is the current leave policy for analysts?"
     assert rewritten["status"] == "query_rewritten"
     assert rewritten["node_state"] == "retrieval"
